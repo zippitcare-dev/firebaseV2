@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<meta name="theme-color" content="#0a0a0f"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-title" content="ZIPPit"/>
+<title>ZIPPit</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="styles.css"/>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<!-- ── SPLASH ─────────────────────────────────────────────── -->
+<div id="splash">
+  <div class="splash-logo">Z</div>
+  <div class="splash-name">ZIPPit</div>
+  <div class="splash-sub">Business Manager</div>
+  <div class="splash-bar"><div class="splash-fill"></div></div>
+</div>
+
+<!-- ── LOGIN ──────────────────────────────────────────────── -->
+<div id="login">
+  <div class="login-logo">
+    <span id="login-logo-text" style="font-size:28px;font-weight:800;color:#fff">Z</span>
+    <img id="login-logo-img" src="" style="display:none;width:100%;height:100%;object-fit:cover"/>
+  </div>
+  <div class="login-title">ZIPPit</div>
+  <div class="login-sub">Sign in to continue</div>
+  <div class="login-card">
+    <div class="login-steps">
+      <div class="login-step on" id="ls1"></div>
+      <div class="login-step" id="ls2"></div>
+    </div>
+    <!-- Step 1: pick user -->
+    <div id="step-user">
+      <div class="section-label">Who are you?</div>
+      <div class="user-grid" id="user-grid">
+        <div class="skel" style="height:90px;border-radius:16px"></div>
+        <div class="skel" style="height:90px;border-radius:16px"></div>
+      </div>
+    </div>
+    <!-- Step 2: PIN -->
+    <div id="step-pin" style="display:none">
+      <div class="pin-name" id="pin-for">Enter your PIN</div>
+      <div class="pin-dots" id="pin-dots">
+        <div class="pin-dot" id="pd0"></div>
+        <div class="pin-dot" id="pd1"></div>
+        <div class="pin-dot" id="pd2"></div>
+        <div class="pin-dot" id="pd3"></div>
+      </div>
+      <div class="numpad" id="numpad"></div>
+      <button class="go-btn" id="go-btn" onclick="checkPin()">GO →</button>
+      <div class="pin-err" id="pin-err"></div>
+      <div class="back-link" onclick="goStep1()">← Change user</div>
+    </div>
+  </div>
+</div>
+
+<!-- ── TOAST ──────────────────────────────────────────────── -->
+<div id="toast"><span id="toast-icon">✓</span><span id="toast-msg"></span></div>
+
+<!-- ── CONFIRM MODAL ──────────────────────────────────────── -->
+<div class="confirm-modal" id="confirm-modal">
+  <div class="confirm-box">
+    <div class="confirm-icon">⚠️</div>
+    <div class="confirm-title" id="confirm-title">Are you sure?</div>
+    <div class="confirm-msg"   id="confirm-msg"></div>
+    <div class="confirm-btns">
+      <button class="btn-secondary w100" onclick="window._confirmCancel()">Cancel</button>
+      <button class="btn-danger w100"    onclick="window._confirmResolve()">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── APP ────────────────────────────────────────────────── -->
+<div id="app">
+
+  <!-- Topbar -->
+  <div class="topbar">
+    <div class="tb-left">
+      <div class="tb-logo">
+        <span id="tb-logo-text" style="font-size:14px;font-weight:800;color:#fff">Z</span>
+        <img id="tb-logo-img" src="" style="display:none;width:100%;height:100%;object-fit:cover;border-radius:10px"/>
+      </div>
+      <span class="tb-title" id="tb-title">Dashboard</span>
+    </div>
+    <div class="tb-right">
+      <div class="chip">
+        <div class="chip-av" id="chip-av">A</div>
+        <span id="chip-name">User</span>
+      </div>
+      <button class="icon-btn" id="theme-btn" onclick="toggleTheme()">☀️</button>
+    </div>
+  </div>
+
+  <!-- Pages -->
+  <div class="content">
+
+    <!-- DASHBOARD -->
+    <div class="page on" id="pg-dashboard">
+      <div class="month-picker">
+        <span style="font-size:16px">📅</span>
+        <select id="dash-month" onchange="showPage('dashboard')"></select>
+        <select id="dash-year"  onchange="showPage('dashboard')"></select>
+      </div>
+      <div class="stat-grid">
+        <div class="stat accent"><div class="stat-val" id="d-rev">₹0</div><div class="stat-label">Revenue</div></div>
+        <div class="stat green"><div class="stat-val" id="d-gp">₹0</div><div class="stat-label">Gross Profit</div></div>
+        <div class="stat amber"><div class="stat-val" id="d-np">₹0</div><div class="stat-label">Net Profit</div></div>
+        <div class="stat red"><div class="stat-val" id="d-pend">₹0</div><div class="stat-label">Pending</div></div>
+      </div>
+      <div class="stat-grid">
+        <div class="stat"><div class="stat-val" id="d-exp" style="color:var(--red)">₹0</div><div class="stat-label">Expenses</div></div>
+        <div class="stat"><div class="stat-val" id="d-sales">0</div><div class="stat-label">Sales Made</div></div>
+      </div>
+      <div id="dash-label-alerts"></div>
+      <div class="sec-hdr"><span class="sec-title">Revenue Trend</span></div>
+      <div class="card" style="padding:12px"><div class="chart-box"><canvas id="chart-dash"></canvas></div></div>
+      <div class="sec-hdr">
+        <span class="sec-title">Top Clients</span>
+        <button class="btn-sm" onclick="showPage('clients')">All</button>
+      </div>
+      <div class="card" id="dash-clients">
+        <div class="skel" style="height:44px;margin-bottom:8px"></div>
+        <div class="skel" style="height:44px"></div>
+      </div>
+    </div>
+
+    <!-- INVENTORY -->
+    <div class="page" id="pg-inventory">
+      <div class="stat-grid">
+        <div class="stat"><div class="stat-val" id="inv-batches">0</div><div class="stat-label">Batches</div></div>
+        <div class="stat green"><div class="stat-val" id="inv-packs">0</div><div class="stat-label">Packs in Stock</div></div>
+      </div>
+      <div class="sec-hdr"><span class="sec-title">All Batches</span></div>
+      <div id="inv-list">
+        <div class="skel" style="height:120px;border-radius:16px;margin-bottom:12px"></div>
+      </div>
+    </div>
+
+    <!-- CLIENTS -->
+    <div class="page" id="pg-clients">
+      <div class="chips" id="cli-chips">
+        <span class="chip-f on" data-f="all">All</span>
+        <span class="chip-f" data-f="low-labels">Low Labels</span>
+      </div>
+      <div class="sec-hdr">
+        <span class="sec-title" id="cli-count">Clients</span>
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="cli-sort" class="form-select" style="padding:6px 10px;font-size:12px;width:auto" onchange="showPage('clients')">
+            <option value="name">Sort: Name</option>
+            <option value="labels-high">Labels: High→Low</option>
+            <option value="labels-low">Labels: Low→High</option>
+          </select>
+          <input id="cli-search" class="form-input" placeholder="Search..." style="width:110px;padding:7px 12px;font-size:13px" oninput="showPage('clients')"/>
+        </div>
+      </div>
+      <div id="cli-list">
+        <div class="skel" style="height:60px;border-radius:12px;margin-bottom:8px"></div>
+      </div>
+    </div>
+
+    <!-- SALES -->
+    <div class="page" id="pg-sales">
+      <div class="chips" id="sale-chips">
+        <span class="chip-f on" data-s="">All</span>
+        <span class="chip-f" data-s="paid">Paid</span>
+        <span class="chip-f" data-s="partial">Partial</span>
+        <span class="chip-f" data-s="pending">Pending</span>
+      </div>
+      <div class="stat-grid">
+        <div class="stat accent"><div class="stat-val" id="sale-rev">₹0</div><div class="stat-label">Revenue</div></div>
+        <div class="stat"><div class="stat-val" id="sale-pend" style="color:var(--amber)">₹0</div><div class="stat-label">Pending</div></div>
+      </div>
+      <div class="sec-hdr"><span class="sec-title" id="sale-count">Sales</span></div>
+      <div id="sale-list">
+        <div class="skel" style="height:60px;border-radius:12px;margin-bottom:8px"></div>
+      </div>
+    </div>
+
+    <!-- MORE -->
+    <div class="page" id="pg-more">
+      <div class="card" style="padding:0 16px">
+        <div class="menu-item" onclick="showPage('payments')" id="menu-pay">
+          <div class="menu-icon" style="background:var(--amber-d)">💳</div>
+          <div><div class="menu-label">Pending Payments</div><div class="menu-sub">Collect dues from clients</div></div>
+          <div class="menu-arrow">›</div>
+        </div>
+        <div class="menu-item" onclick="showPage('expenses')" id="menu-exp">
+          <div class="menu-icon" style="background:var(--red-d)">💸</div>
+          <div><div class="menu-label">Expenses</div><div class="menu-sub">All business costs</div></div>
+          <div class="menu-arrow">›</div>
+        </div>
+        <div class="menu-item" onclick="showPage('profit')" id="menu-profit">
+          <div class="menu-icon" style="background:var(--green-d)">📊</div>
+          <div><div class="menu-label">Profit Report</div><div class="menu-sub">Revenue vs profit breakdown</div></div>
+          <div class="menu-arrow">›</div>
+        </div>
+      </div>
+      <div class="sec-hdr"><span class="sec-title">Owner Tools</span></div>
+      <div class="card" style="padding:0 16px" id="owner-tools">
+        <div class="menu-item" onclick="openSettingsModal();populateLabelSheetCatSelect()">
+          <div class="menu-icon" style="background:var(--accent-d)">⚙️</div>
+          <div><div class="menu-label">Settings</div><div class="menu-sub">Pack categories, label sheets, categories</div></div>
+          <div class="menu-arrow">›</div>
+        </div>
+        <div class="menu-item" onclick="openUsersModal()">
+          <div class="menu-icon" style="background:var(--blue-d)">👥</div>
+          <div><div class="menu-label">Users & PINs</div><div class="menu-sub">Manage team access</div></div>
+          <div class="menu-arrow">›</div>
+        </div>
+        <div class="menu-item" onclick="openAuditModal()">
+          <div class="menu-icon" style="background:var(--accent-d)">📋</div>
+          <div><div class="menu-label">Audit Log</div><div class="menu-sub">Every change ever made</div></div>
+          <div class="menu-arrow">›</div>
+        </div>
+        <div class="menu-item" onclick="openLogoModal()">
+          <div class="menu-icon" style="background:var(--green-d)">🖼️</div>
+          <div><div class="menu-label">App Logo</div><div class="menu-sub">Upload custom logo</div></div>
+          <div class="menu-arrow">›</div>
+        </div>
+      </div>
+      <div class="sec-hdr"><span class="sec-title">Session</span></div>
+      <div class="card" style="padding:0 16px">
+        <div class="menu-item" onclick="logout()">
+          <div class="menu-icon" style="background:var(--red-d)">🚪</div>
+          <div><div class="menu-label" style="color:var(--red)">Logout</div><div class="menu-sub" id="logout-sub">Logged in as —</div></div>
+        </div>
+      </div>
+      <div class="version">ZIPPit v2.0 · Firebase · Multi-file architecture</div>
+    </div>
+
+  </div><!-- /content -->
+
+  <!-- Bottom Nav -->
+  <nav class="bnav">
+    <button class="bnav-item on" data-p="dashboard" onclick="showPage('dashboard')"><span class="bnav-icon">🏠</span><span>Home</span></button>
+    <button class="bnav-item" data-p="inventory"  onclick="showPage('inventory')"><span class="bnav-icon">📦</span><span>Stock</span></button>
+    <button class="bnav-item" data-p="clients"    onclick="showPage('clients')"><span class="bnav-icon">👥</span><span>Clients</span></button>
+    <button class="bnav-item" data-p="sales"      onclick="showPage('sales')"><span class="bnav-icon">🧾</span><span>Sales</span><div class="bnav-dot" id="sale-dot"></div></button>
+    <button class="bnav-item" data-p="more"       onclick="showPage('more')"><span class="bnav-icon">☰</span><span>More</span></button>
+  </nav>
+  <button class="fab hide" id="fab" onclick="openAddModal()">＋</button>
+</div>
+
+<!-- ═══════════════ MODALS ═══════════════ -->
+
+<!-- ADD BATCH -->
+<div class="modal-bg" id="modal-batch">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div class="modal-title">New Batch</div>
+      <button class="modal-close" onclick="document.getElementById('modal-batch').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Batch No.</label><input class="form-input" id="b-no" placeholder="e.g. B-001"/></div>
+        <div class="form-group"><label class="form-label">Purchase Date</label><input class="form-input" type="date" id="b-date"/></div>
+      </div>
+      <div class="form-group"><label class="form-label">Total Delivery Charge (₹)</label><input class="form-input" type="number" id="b-delivery" placeholder="0" oninput="updateBatchCostPreview()"/></div>
+      <div class="form-group"><label class="form-label">Notes (optional)</label><input class="form-input" id="b-notes" placeholder="Any remarks..."/></div>
+      <div class="sec-hdr" style="margin-top:4px"><span class="sec-title">Pack Types in this Batch</span></div>
+      <div id="batch-item-rows"></div>
+      <div style="background:var(--surface2);border-radius:var(--r12);padding:12px;margin-bottom:16px;font-size:12px;color:var(--text2)" id="batch-cost-preview">Enter delivery and quantities to see cost per pack</div>
+      <button class="btn-primary" onclick="submitBatch()">Save Batch</button>
+    </div>
+  </div>
+</div>
+
+<!-- PACK WASTAGE -->
+<div class="modal-bg" id="modal-wastage">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div>
+        <div class="modal-title">Mark Pack Wastage</div>
+        <div style="font-size:12px;color:var(--text2);margin-top:2px">Batch: <span id="w-batch-no"></span></div>
+      </div>
+      <button class="modal-close" onclick="document.getElementById('modal-wastage').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group"><label class="form-label">Pack Type</label><select class="form-select" id="w-batch-cat"></select></div>
+      <div class="form-group"><label class="form-label">Quantity Wasted</label><input class="form-input" type="number" id="w-qty" placeholder="0"/></div>
+      <div class="form-group"><label class="form-label">Reason (required)</label><input class="form-input" id="w-note" placeholder="e.g. Damaged during transport"/></div>
+      <button class="btn-primary" onclick="submitWastage()">Record Wastage</button>
+    </div>
+  </div>
+</div>
+
+<!-- ADD CLIENT -->
+<div class="modal-bg" id="modal-client">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div class="modal-title" id="cli-modal-title">New Client</div>
+      <button class="modal-close" onclick="document.getElementById('modal-client').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group"><label class="form-label">Client Name</label><input class="form-input" id="c-name" placeholder="e.g. Royal Sweets"/></div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Location</label><input class="form-input" id="c-loc" placeholder="Area / City"/></div>
+        <div class="form-group"><label class="form-label">Phone</label><input class="form-input" id="c-phone" placeholder="+91 ..."/></div>
+      </div>
+      <div class="form-group"><label class="form-label">Notes (optional)</label><input class="form-input" id="c-notes" placeholder="Any remarks..."/></div>
+      <div id="cli-cat-rows"></div>
+      <button class="btn-primary" style="margin-top:16px" onclick="submitClient()">Save Client</button>
+    </div>
+  </div>
+</div>
+
+<!-- CLIENT DETAIL -->
+<div class="modal-bg" id="modal-cli-detail">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div style="display:flex;align-items:center;gap:10px">
+        <div class="li-av" id="cdet-av" style="width:42px;height:42px;border-radius:13px;font-size:15px">AB</div>
+        <div>
+          <div class="modal-title" id="cdet-name">Client</div>
+          <div style="font-size:12px;color:var(--text2)" id="cdet-sub"></div>
+        </div>
+      </div>
+      <button class="modal-close" onclick="document.getElementById('modal-cli-detail').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="card-sm mb12">
+        <div class="sec-title mb8">Selling Prices</div>
+        <div id="cdet-prices"></div>
+      </div>
+      <div class="card-sm mb12">
+        <div class="sec-title mb8">Update Price</div>
+        <div class="form-row mb8">
+          <div class="form-group"><label class="form-label">Pack Type</label><select class="form-select" id="cdet-cat-sel"></select></div>
+          <div class="form-group"><label class="form-label">New Price (₹)</label><input class="form-input" type="number" id="cdet-new-price" placeholder="0"/></div>
+        </div>
+        <button class="btn-primary" style="padding:11px" onclick="submitPriceUpdate()">Update Price</button>
+      </div>
+      <div class="sec-title mb8">Label Inventory</div>
+      <div id="cdet-labels"></div>
+      <div style="display:flex;gap:10px;margin-top:16px">
+        <button class="btn-secondary" style="flex:1" onclick="openClientModal(window._editCliId)">Edit Details</button>
+        <button class="btn-danger"    style="flex:1" onclick="deleteClient()">Delete Client</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ADD LABEL SHEETS -->
+<div class="modal-bg" id="modal-add-sheets">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div>
+        <div class="modal-title">Add Label Sheets</div>
+        <div style="font-size:12px;color:var(--text2);margin-top:2px" id="sheet-cat-name"></div>
+        <div style="font-size:11px;color:var(--accent);margin-top:2px" id="sheet-labels-info"></div>
+      </div>
+      <button class="modal-close" onclick="document.getElementById('modal-add-sheets').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group"><label class="form-label">Number of Sheets</label><input class="form-input" type="number" id="add-sheet-count" placeholder="e.g. 10"/></div>
+      <button class="btn-primary" onclick="submitAddSheets()">Add Sheets</button>
+    </div>
+  </div>
+</div>
+
+<!-- LABEL WASTAGE -->
+<div class="modal-bg" id="modal-label-wastage">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div>
+        <div class="modal-title">Label Wastage</div>
+        <div style="font-size:12px;color:var(--text2);margin-top:2px" id="lw-cat-name"></div>
+        <div style="font-size:11px;color:var(--amber);margin-top:2px" id="lw-remaining"></div>
+      </div>
+      <button class="modal-close" onclick="document.getElementById('modal-label-wastage').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group"><label class="form-label">Labels Wasted</label><input class="form-input" type="number" id="lw-qty" placeholder="0"/></div>
+      <div class="form-group"><label class="form-label">Reason (required)</label><input class="form-input" id="lw-note" placeholder="e.g. Printing error, damaged sheet"/></div>
+      <button class="btn-primary" onclick="submitLabelWastage()">Record Wastage</button>
+    </div>
+  </div>
+</div>
+
+<!-- ADD SALE -->
+<div class="modal-bg" id="modal-sale">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div class="modal-title">New Sale</div>
+      <button class="modal-close" onclick="document.getElementById('modal-sale').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group"><label class="form-label">Client</label>
+        <select class="form-select" id="s-client" onchange="loadSalePackRows()">
+          <option value="">— Select client —</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Sale Date</label><input class="form-input" type="date" id="s-date"/></div>
+        <div class="form-group"><label class="form-label">Batch</label>
+          <select class="form-select" id="s-batch" onchange="loadSalePackRows()">
+            <option value="">— Select batch —</option>
+          </select>
+        </div>
+      </div>
+      <div class="sec-hdr"><span class="sec-title">Packs Sold + Cost Breakdown</span></div>
+      <div id="sale-pack-rows" style="margin-bottom:14px">
+        <div style="color:var(--text3);font-size:13px;padding:12px 0">Select a client and batch to see pack types</div>
+      </div>
+      <!-- Live calculation preview -->
+      <div style="background:var(--surface2);border-radius:var(--r12);padding:14px;margin-bottom:14px">
+        <div class="info-row"><span class="info-label">Total Revenue</span><span class="info-val" id="s-prev-rev">₹0</span></div>
+        <div class="info-row"><span class="info-label">Total Cost</span><span class="info-val" id="s-prev-cost">₹0</span></div>
+        <div class="info-row" style="border:none"><span class="info-label">Gross Profit</span><span class="info-val" style="color:var(--green)" id="s-prev-profit">₹0</span></div>
+      </div>
+      <div class="form-group"><label class="form-label">Payment Status</label>
+        <select class="form-select" id="s-pay-status" onchange="togglePaidField()">
+          <option value="paid">Paid</option>
+          <option value="partial">Partial</option>
+          <option value="pending">Pending</option>
+        </select>
+      </div>
+      <div class="form-group" id="s-paid-wrap" style="display:none">
+        <label class="form-label">Amount Paid Now (₹)</label>
+        <input class="form-input" type="number" id="s-paid" placeholder="Enter 0 if nothing paid yet"/>
+      </div>
+      <div style="font-size:11px;color:var(--text3);margin-bottom:14px">
+        Entered by: <strong style="color:var(--text2)" id="s-enterer">—</strong> · <span id="s-ts"></span>
+      </div>
+      <button class="btn-primary" onclick="submitSale()">Save Sale</button>
+    </div>
+  </div>
+</div>
+
+<!-- SALE DETAIL -->
+<div class="modal-bg" id="modal-sale-detail">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div class="modal-title">Sale Details</div>
+      <button class="modal-close" onclick="document.getElementById('modal-sale-detail').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="sale-detail-content"></div>
+      <div style="display:flex;gap:10px;margin-top:16px">
+        <button class="btn-secondary" style="flex:1" onclick="editSalePayment()">Update Payment</button>
+        <button class="btn-danger"    style="flex:1" onclick="deleteSale()">Delete Sale</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- SETTINGS -->
+<div class="modal-bg" id="modal-settings">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div class="modal-title">Settings</div>
+      <button class="modal-close" onclick="document.getElementById('modal-settings').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <!-- Pack Categories -->
+      <div class="form-group">
+        <label class="form-label">Pack Categories</label>
+        <div id="s-pack-cats" style="margin-bottom:10px"></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
+          <input class="form-input" id="new-cat-model" placeholder="Model (e.g. Square)"/>
+          <input class="form-input" id="new-cat-size"  placeholder="Size (e.g. 2L)"/>
+        </div>
+        <div style="display:flex;gap:8px">
+          <input class="form-input" id="new-cat-bottles" type="number" placeholder="Bottles/pack" style="flex:1"/>
+          <button class="btn-sm" style="height:46px;padding:0 16px" onclick="addPackCategory()">Add</button>
+        </div>
+      </div>
+      <div class="divider"></div>
+      <!-- Label Sheets -->
+      <div class="form-group">
+        <label class="form-label">Label Sheets</label>
+        <div id="s-label-sheets" style="margin-bottom:10px"></div>
+        <div class="form-group"><label class="form-label">Category</label><select class="form-select" id="new-sheet-cat"></select></div>
+        <div class="form-row" style="margin-bottom:8px">
+          <div><label class="form-label">Labels/Sheet</label><input class="form-input" id="new-sheet-labels" type="number" placeholder="24"/></div>
+          <div><label class="form-label">Price/Sheet (₹)</label><input class="form-input" id="new-sheet-price" type="number" placeholder="25" value="25"/></div>
+        </div>
+        <button class="btn-sm w100" style="padding:10px" onclick="addLabelSheet()">Add / Update Sheet</button>
+      </div>
+      <div class="divider"></div>
+      <!-- Expense Categories -->
+      <div class="form-group">
+        <label class="form-label">Expense Categories</label>
+        <div id="s-exp-cats" style="margin-bottom:10px"></div>
+        <div style="display:flex;gap:8px">
+          <input class="form-input" id="new-exp-cat" placeholder="e.g. Marketing" style="flex:1"/>
+          <button class="btn-sm" style="height:46px;padding:0 16px" onclick="addExpCat()">Add</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- USERS -->
+<div class="modal-bg" id="modal-users">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div class="modal-title">Users & PINs</div>
+      <button class="modal-close" onclick="document.getElementById('modal-users').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="users-list" style="margin-bottom:16px"></div>
+      <div class="divider"></div>
+      <div class="sec-title" style="margin-bottom:12px">Add New User</div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Name</label><input class="form-input" id="nu-name" placeholder="Full name"/></div>
+        <div class="form-group"><label class="form-label">Initials</label><input class="form-input" id="nu-init" placeholder="AB" maxlength="2"/></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Role</label>
+          <select class="form-select" id="nu-role">
+            <option value="owner">Owner</option>
+            <option value="partner">Partner</option>
+            <option value="staff" selected>Staff</option>
+          </select>
+        </div>
+        <div class="form-group"><label class="form-label">4-Digit PIN</label><input class="form-input" id="nu-pin" type="password" maxlength="4" placeholder="****"/></div>
+      </div>
+      <button class="btn-primary" onclick="addUser()">Add User</button>
+    </div>
+  </div>
+</div>
+
+<!-- AUDIT LOG -->
+<div class="modal-bg" id="modal-audit">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div class="modal-title">Audit Log</div>
+      <button class="modal-close" onclick="document.getElementById('modal-audit').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="audit-list"></div>
+    </div>
+  </div>
+</div>
+
+<!-- LOGO -->
+<div class="modal-bg" id="modal-logo">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-header">
+      <div class="modal-title">App Logo</div>
+      <button class="modal-close" onclick="document.getElementById('modal-logo').classList.remove('show')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex;flex-direction:column;align-items:center;gap:14px;margin-bottom:20px">
+        <div style="width:80px;height:80px;border-radius:22px;background:var(--accent);display:flex;align-items:center;justify-content:center;overflow:hidden" id="logo-preview">
+          <span id="logo-prev-text" style="font-size:36px;font-weight:800;color:#fff">Z</span>
+          <img id="logo-prev-img" src="" style="display:none;width:100%;height:100%;object-fit:cover"/>
+        </div>
+        <div style="font-size:13px;color:var(--text2);text-align:center">Appears on login screen and topbar.<br/>Stored on this device.</div>
+      </div>
+      <input type="file" id="logo-file" accept="image/*" style="display:none" onchange="previewLogo(event)"/>
+      <button class="btn-secondary w100" style="margin-bottom:10px" onclick="document.getElementById('logo-file').click()">Choose Image</button>
+      <button class="btn-primary" onclick="saveLogo()">Save Logo</button>
+      <button class="btn-danger w100" style="margin-top:8px" onclick="removeLogo()">Remove Logo</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// Logout (inline because it needs to reset the whole app)
+function logout() {
+  document.getElementById('app').classList.remove('show');
+  document.getElementById('login').style.display = '';
+  document.getElementById('login').classList.remove('out');
+  document.getElementById('step-user').style.display = 'block';
+  document.getElementById('step-pin').style.display  = 'none';
+  document.getElementById('ls2').classList.remove('on');
+  document.querySelectorAll('.user-btn').forEach(b => b.classList.remove('sel'));
+}
+</script>
+
+<!-- Audit row styles (in HTML since referenced by audit.js) -->
+<style>
+.audit-row { padding:11px 0;border-bottom:1px solid var(--border); }
+.audit-row:last-child { border-bottom:none; }
+.audit-action { display:inline-block;font-size:10px;font-weight:700;padding:2px 8px;border-radius:99px;margin-bottom:4px; }
+.a-create { background:var(--green-d);color:var(--green); }
+.a-update { background:var(--blue-d); color:var(--blue);  }
+.a-delete { background:var(--red-d);  color:var(--red);   }
+</style>
+</body>
+</html>
