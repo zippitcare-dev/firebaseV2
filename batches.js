@@ -1,264 +1,298 @@
-// batches.js — Inventory / batch management
+// batches.js
 import { DB, objToArr, fmt, today, nowISO } from './firebase.js';
-import { toast, confirm2 } from './app.js';
-import { settings, getCategoryName, labelCostPerPack } from './settings.js';
-import { currentUser } from './users.js';
-import { auditLog } from './audit.js';
+import { STATE } from './state.js';
+import { toast, confirm2 } from './ui.js';
+import { getCatName, labelCostPerPack } from './settings.js';
 
-export let batches = [];
-
-// ── LOAD ──────────────────────────────────────────────────────
 export async function loadBatches() {
   const data = await DB.get('batches');
-  batches = objToArr(data);
+  STATE.batches = objToArr(data);
 }
 
-// ── RENDER INVENTORY PAGE ─────────────────────────────────────
+// ── HELPERS ──────────────────────────────────────────────────
+export function isBatchSoldOut(b) {
+  const items = Object.values(b.items||{});
+  if(!items.length) return false;
+  return items.every(it=>Number(it.qtyRemaining||0)<=0);
+}
+export function hasSales(batchId) {
+  return STATE.sales.some(s=>s.batchId===batchId);
+}
+
+// ── RENDER ───────────────────────────────────────────────────
 export function renderInventory() {
-  const totalBatches = batches.length;
-  let   totalPacks   = 0;
-  batches.forEach(b => {
-    Object.values(b.items || {}).forEach(it => { totalPacks += Number(it.qtyRemaining || 0); });
+  const filter = document.querySelector('#inv-filter-chips .chip-f.on')?.dataset.f||'active';
+
+  let list = STATE.batches.filter(b=>{
+    if(b.deleted) return false;
+    const so = isBatchSoldOut(b);
+    if(filter==='active')  return !so;
+    if(filter==='soldout') return so;
+    return true; // all
   });
-  document.getElementById('inv-batches').textContent = totalBatches;
-  document.getElementById('inv-packs').textContent   = totalPacks.toLocaleString();
+
+  // Summary stats per category for filtered list
+  const catTotals = {};
+  list.forEach(b=>{
+    Object.entries(b.items||{}).forEach(([catId,it])=>{
+      if(!catTotals[catId]) catTotals[catId]={name:getCatName(catId),qty:0};
+      catTotals[catId].qty += Number(it.qtyRemaining||0);
+    });
+  });
+
+  document.getElementById('inv-batch-count').textContent = list.length;
+
+  // Category summary
+  const summaryEl = document.getElementById('inv-cat-summary');
+  const catEntries = Object.entries(catTotals).filter(([,v])=>v.qty>0);
+  if(catEntries.length) {
+    summaryEl.innerHTML = catEntries.map(([catId,v])=>`
+      <div class="stat" style="padding:10px 12px">
+        <div class="stat-val" style="font-size:16px;${v.qty<20?'color:var(--red)':''}">${v.qty}</div>
+        <div class="stat-label">${v.name}${v.qty<20?' ⚠️':''}</div>
+      </div>`).join('');
+  } else {
+    summaryEl.innerHTML='<div style="color:var(--text3);font-size:13px;padding:8px 0">No packs in this filter</div>';
+  }
 
   const el = document.getElementById('inv-list');
-  if (!batches.length) {
-    el.innerHTML = `<div class="empty"><div class="empty-icon">📦</div><div class="empty-text">No batches yet</div><div class="empty-sub">Tap + to add your first batch</div></div>`;
+  if(!list.length){
+    el.innerHTML='<div class="empty"><div class="empty-icon">📦</div><div class="empty-text">No batches</div><div class="empty-sub">Tap + to add your first batch</div></div>';
     return;
   }
-  el.innerHTML = '';
-  [...batches].reverse().forEach(b => renderBatchCard(el, b));
-}
-
-function renderBatchCard(container, b) {
-  const items = Object.values(b.items || {});
-  const totalQtyBought    = items.reduce((s, it) => s + Number(it.qtyBought    || 0), 0);
-  const totalQtyRemaining = items.reduce((s, it) => s + Number(it.qtyRemaining || 0), 0);
-  const totalQtyWasted    = items.reduce((s, it) => s + Number(it.qtyWasted    || 0), 0);
-
-  let itemsHtml = items.map(it => `
-    <div class="pack-card" style="margin-bottom:8px">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-        <span class="pack-card-title">${getCategoryName(it.categoryId)}</span>
-        <span class="badge b-purple">${Number(it.qtyRemaining || 0)} remaining</span>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;font-size:11px;text-align:center">
-        <div style="background:var(--surface);border-radius:8px;padding:6px">
-          <div style="color:var(--text2)">Bought</div>
-          <div style="font-weight:800;color:var(--text)">${it.qtyBought}</div>
+  el.innerHTML='';
+  [...list].sort((a,b)=>b.createdAt>a.createdAt?1:-1).forEach(b=>{
+    const so = isBatchSoldOut(b);
+    const items = Object.values(b.items||{});
+    const totalBought    = items.reduce((s,it)=>s+Number(it.qtyBought||0),0);
+    const totalRemaining = items.reduce((s,it)=>s+Number(it.qtyRemaining||0),0);
+    const card = document.createElement('div');
+    card.className='card';
+    card.style.cursor='pointer';
+    card.onclick=()=>openBatchDetail(b.id);
+    card.innerHTML=`
+      <div class="card-header">
+        <div>
+          <div style="font-size:16px;font-weight:800">${b.batchNo}</div>
+          <div style="font-size:12px;color:var(--text2)">📅 ${b.purchaseDate} · By ${b.createdBy||'—'}</div>
         </div>
-        <div style="background:var(--surface);border-radius:8px;padding:6px">
-          <div style="color:var(--text2)">Sold</div>
-          <div style="font-weight:800;color:var(--green)">${Number(it.qtySold || 0)}</div>
-        </div>
-        <div style="background:var(--surface);border-radius:8px;padding:6px">
-          <div style="color:var(--text2)">Wasted</div>
-          <div style="font-weight:800;color:var(--red)">${Number(it.qtyWasted || 0)}</div>
-        </div>
+        <span class="badge ${so?'b-red':'b-green'}">${so?'Sold Out':'Active'}</span>
       </div>
-      <div style="margin-top:8px;font-size:11px;color:var(--text2)">
-        Buy cost: ${fmt(it.buyingCostPerPack)}/pack · Delivery: ${fmt(it.deliveryShare)}/pack · <span style="color:var(--accent);font-weight:700">Total: ${fmt(it.totalCostPerPack)}/pack</span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        ${items.map(it=>`
+          <div style="background:var(--surface2);border-radius:8px;padding:7px 10px;font-size:12px">
+            <div style="color:var(--text2)">${getCatName(it.categoryId)}</div>
+            <div style="font-weight:800;color:${Number(it.qtyRemaining||0)<20?'var(--red)':'var(--text)'}">${it.qtyRemaining||0} left</div>
+            <div style="font-size:10px;color:var(--accent)">${fmt(it.totalCostPerPack||0)}/pack</div>
+          </div>`).join('')}
       </div>
-    </div>`).join('');
-
-  const card = document.createElement('div');
-  card.className = 'card';
-  card.innerHTML = `
-    <div class="card-header">
-      <div>
-        <div style="font-size:16px;font-weight:800;color:var(--text)">${b.batchNo}</div>
-        <div style="font-size:12px;color:var(--text2);margin-top:2px">📅 ${b.purchaseDate} · By ${b.createdBy}</div>
-      </div>
-      <span class="badge ${totalQtyRemaining > 0 ? 'b-green' : 'b-red'}">${totalQtyRemaining > 0 ? 'Active' : 'Empty'}</span>
-    </div>
-    ${itemsHtml}
-    <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px;display:flex;justify-content:space-between;align-items:center;font-size:12px">
-      <span style="color:var(--text2)">Delivery: ${fmt(b.deliveryCharge)} · ${totalQtyBought} total packs</span>
-      <div style="display:flex;gap:8px">
-        ${currentUser.role !== 'staff' ? `<button class="btn-sm outline" onclick="window.openWastageModal('${b.id}')">Mark Wastage</button>` : ''}
-        ${currentUser.role === 'owner' ? `<button class="btn-danger" style="padding:5px 10px;font-size:11px;border-radius:8px" onclick="window.deleteBatch('${b.id}')">Delete</button>` : ''}
-      </div>
-    </div>
-    ${b.notes ? `<div style="font-size:12px;color:var(--text2);margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">${b.notes}</div>` : ''}`;
-  container.appendChild(card);
-}
-
-// ── OPEN BATCH MODAL ──────────────────────────────────────────
-export function openBatchModal() {
-  document.getElementById('b-no').value       = '';
-  document.getElementById('b-date').value     = today();
-  document.getElementById('b-total-cost').value = '';
-  document.getElementById('b-delivery').value = '';
-  document.getElementById('b-notes').value    = '';
-  buildBatchItemRows();
-  updateBatchCostPreview();
-  document.getElementById('modal-batch').classList.add('show');
-}
-
-function buildBatchItemRows() {
-  const el = document.getElementById('batch-item-rows');
-  el.innerHTML = '';
-  settings.packCategories.forEach(cat => {
-    const row = document.createElement('div');
-    row.className = 'pack-card';
-    row.id = `brow_${cat.id}`;
-    row.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <div class="pack-card-title">${cat.model} ${cat.size}</div>
-        <span style="font-size:11px;color:var(--text2)">${cat.bottlesPerPack} bottles/pack</span>
-      </div>
-      <div class="pack-field">
-        <label class="pack-field-label">Quantity (packs)</label>
-        <input class="pack-input" type="number" min="0" placeholder="0"
-          id="bq_${cat.id}" oninput="window.updateBatchCostPreview()"/>
-      </div>
-      <div class="pack-field">
-        <label class="pack-field-label">Buying Cost per Pack (₹)</label>
-        <input class="pack-input" type="number" min="0" placeholder="0"
-          id="bc_${cat.id}" oninput="window.updateBatchCostPreview()"/>
-      </div>
-      <div class="pack-preview" id="bprev_${cat.id}"></div>`;
-    el.appendChild(row);
+      <div style="font-size:11px;color:var(--text3)">Delivery: ${fmt(b.deliveryCharge||0)} · ${totalBought} bought · ${totalRemaining} remaining</div>`;
+    el.appendChild(card);
   });
 }
 
-export function updateBatchCostPreview() {
-  const totalCost = Number(document.getElementById('b-total-cost')?.value || 0);
-  const delivery  = Number(document.getElementById('b-delivery')?.value   || 0);
-  let totalPacks  = 0;
-  settings.packCategories.forEach(cat => {
-    totalPacks += Number(document.getElementById('bq_' + cat.id)?.value || 0);
+// ── BATCH DETAIL MODAL ────────────────────────────────────────
+export function openBatchDetail(batchId) {
+  const b = STATE.batches.find(x=>x.id===batchId);
+  if(!b) return;
+  window._detailBatchId = batchId;
+  const items = Object.values(b.items||{});
+  const so = isBatchSoldOut(b);
+  const canDelete = !hasSales(batchId);
+
+  document.getElementById('bd-title').textContent = b.batchNo;
+  document.getElementById('bd-sub').textContent   = `${b.purchaseDate} · By ${b.createdBy||'—'}`;
+
+  let html='';
+  items.forEach(it=>{
+    html+=`<div class="info-row">
+      <span class="info-label">${getCatName(it.categoryId)}</span>
+      <div style="text-align:right">
+        <div style="font-weight:700">${it.qtyRemaining||0} remaining / ${it.qtyBought||0} bought</div>
+        <div style="font-size:11px;color:var(--text2)">Sold:${it.qtySold||0} · Wasted:${it.qtyWasted||0} · ${fmt(it.totalCostPerPack||0)}/pack</div>
+      </div>
+    </div>`;
   });
-  const deliveryPerPack = totalPacks > 0 ? delivery / totalPacks : 0;
-  settings.packCategories.forEach(cat => {
-    const qty   = Number(document.getElementById('bq_'  + cat.id)?.value || 0);
-    const cost  = Number(document.getElementById('bc_'  + cat.id)?.value || 0);
-    const prev  = document.getElementById('bprev_' + cat.id);
-    if (!prev) return;
-    if (qty > 0 && cost > 0) {
-      const total = cost + deliveryPerPack;
-      prev.textContent = `Buy: ${fmt(cost)} + Delivery: ${fmt(deliveryPerPack)} = ${fmt(total)}/pack`;
-    } else {
-      prev.textContent = '';
-    }
-  });
+  html+=`<div class="info-row"><span class="info-label">Delivery Charge</span><span class="info-val">${fmt(b.deliveryCharge||0)}</span></div>`;
+  html+=`<div class="info-row" style="border:none"><span class="info-label">Notes</span><span class="info-val">${b.notes||'—'}</span></div>`;
+  document.getElementById('bd-items').innerHTML=html;
+
+  // Wastage button
+  document.getElementById('bd-wastage-btn').style.display = so?'none':'block';
+  // Sold out toggle
+  const soBtn = document.getElementById('bd-soldout-btn');
+  soBtn.textContent = so?'Mark Active':'Mark Sold Out';
+  // Delete button
+  const delBtn = document.getElementById('bd-delete-btn');
+  delBtn.style.display = canDelete?'block':'none';
+  if(!canDelete) {
+    document.getElementById('bd-no-delete-msg').style.display='block';
+  } else {
+    document.getElementById('bd-no-delete-msg').style.display='none';
+  }
+
+  document.getElementById('modal-batch-detail').classList.add('show');
 }
 
-// ── SUBMIT BATCH ──────────────────────────────────────────────
-export async function submitBatch() {
-  const batchNo    = document.getElementById('b-no').value.trim();
-  const date       = document.getElementById('b-date').value;
-  const delivery   = Number(document.getElementById('b-delivery').value || 0);
-  const notes      = document.getElementById('b-notes').value;
-  if (!batchNo || !date) { toast('Fill batch number and date', true); return; }
-
-  let totalPacks = 0;
-  const items    = {};
-  settings.packCategories.forEach(cat => {
-    const qty  = Number(document.getElementById('bq_' + cat.id)?.value || 0);
-    const cost = Number(document.getElementById('bc_' + cat.id)?.value || 0);
-    if (qty > 0) {
-      totalPacks += qty;
-      items[cat.id] = { categoryId: cat.id, qtyBought: qty, buyingCostPerPack: cost, qtySold: 0, qtyWasted: 0, qtyRemaining: qty };
-    }
-  });
-
-  if (!totalPacks) { toast('Add at least one pack type with quantity', true); return; }
-
-  // Calculate delivery share and total cost per pack
-  const deliveryPerPack = totalPacks > 0 ? delivery / totalPacks : 0;
-  Object.keys(items).forEach(catId => {
-    items[catId].deliveryShare    = deliveryPerPack;
-    items[catId].totalCostPerPack = items[catId].buyingCostPerPack + deliveryPerPack;
-  });
-
-  const btn = document.querySelector('#modal-batch .btn-primary');
-  btn.textContent = 'Saving…'; btn.disabled = true;
-
-  const batch = {
-    batchNo, purchaseDate: date, deliveryCharge: delivery,
-    totalPacks, items, notes,
-    createdAt: nowISO(), createdBy: currentUser.name,
-    modifiedAt: nowISO(), modifiedBy: currentUser.name,
-  };
-
-  const r = await DB.push('batches', batch);
-  await auditLog('CREATE', 'Inventory', r.key, null, batchNo);
-
-  btn.textContent = 'Save Batch'; btn.disabled = false;
-  document.getElementById('modal-batch').classList.remove('show');
-  toast('Batch saved!');
-
-  const data = await DB.get('batches');
-  batches = objToArr(data);
+export async function toggleBatchSoldOut() {
+  const b = STATE.batches.find(x=>x.id===window._detailBatchId);
+  if(!b) return;
+  const so = isBatchSoldOut(b);
+  if(!so) {
+    // Mark all remaining as 0
+    const updates={};
+    Object.keys(b.items||{}).forEach(catId=>{
+      updates[`batches/${b.id}/items/${catId}/qtyRemaining`]=0;
+    });
+    await DB.multiUpdate(updates);
+    toast('Batch marked as Sold Out');
+  } else {
+    // Restore remaining = bought - sold - wasted
+    const updates={};
+    Object.entries(b.items||{}).forEach(([catId,it])=>{
+      const rem = Math.max(0, Number(it.qtyBought||0)-Number(it.qtySold||0)-Number(it.qtyWasted||0));
+      updates[`batches/${b.id}/items/${catId}/qtyRemaining`]=rem;
+    });
+    await DB.multiUpdate(updates);
+    toast('Batch marked as Active');
+  }
+  document.getElementById('modal-batch-detail').classList.remove('show');
+  await loadBatches();
   renderInventory();
 }
 
-// ── DELETE BATCH ──────────────────────────────────────────────
-export async function deleteBatch(id) {
-  const b = batches.find(x => x.id === id);
-  await confirm2(`Delete batch ${b?.batchNo}?`, 'This cannot be undone.', async () => {
-    await DB.remove('batches/' + id);
-    await auditLog('DELETE', 'Inventory', id, b?.batchNo, null);
-    toast('Batch deleted');
-    const data = await DB.get('batches');
-    batches = objToArr(data);
-    renderInventory();
+export async function deleteBatch() {
+  const b = STATE.batches.find(x=>x.id===window._detailBatchId);
+  if(!b) return;
+  const note = document.getElementById('bd-delete-note').value.trim();
+  if(!note){toast('Enter a reason to delete',true);return;}
+  const ok = await confirm2(`Delete batch ${b.batchNo}?`,`Reason: "${note}"\nThis cannot be undone.`);
+  if(!ok) return;
+  await DB.update('batches/'+b.id,{deleted:true,deletedNote:note,deletedAt:nowISO(),deletedBy:STATE.user.name});
+  toast('Batch deleted');
+  document.getElementById('modal-batch-detail').classList.remove('show');
+  await loadBatches();
+  renderInventory();
+}
+
+// ── ADD BATCH MODAL ───────────────────────────────────────────
+export function openBatchModal() {
+  document.getElementById('b-no').value='';
+  document.getElementById('b-date').value=today();
+  document.getElementById('b-delivery').value='';
+  document.getElementById('b-notes').value='';
+  buildBatchRows();
+  document.getElementById('modal-batch').classList.add('show');
+}
+
+function buildBatchRows(){
+  const el = document.getElementById('batch-item-rows');
+  el.innerHTML='';
+  STATE.settings.packCategories.forEach(cat=>{
+    el.innerHTML+=`
+      <div class="pack-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <span style="font-size:14px;font-weight:700">${cat.model} ${cat.size}</span>
+          <span style="font-size:11px;color:var(--text2)">${cat.bottlesPerPack} bottles/pack</span>
+        </div>
+        <div class="form-row" style="gap:10px">
+          <div>
+            <label class="form-label">Qty (packs)</label>
+            <input class="pack-input" type="number" inputmode="numeric" id="bq_${cat.id}" placeholder="0" oninput="window.calcBatchPreview()"/>
+          </div>
+          <div>
+            <label class="form-label">Buy cost/pack (₹)</label>
+            <input class="pack-input" type="number" inputmode="numeric" id="bc_${cat.id}" placeholder="0" oninput="window.calcBatchPreview()"/>
+          </div>
+        </div>
+        <div style="font-size:11px;color:var(--green);margin-top:6px;font-weight:600" id="bprev_${cat.id}"></div>
+      </div>`;
   });
 }
 
-// ── WASTAGE MODAL ─────────────────────────────────────────────
-export function openWastageModal(batchId) {
-  const b = batches.find(x => x.id === batchId);
-  if (!b) return;
-  window._wastageTargetBatchId = batchId;
-  const sel = document.getElementById('w-batch-cat');
-  sel.innerHTML = '<option value="">— Select pack type —</option>' +
-    Object.values(b.items || {}).map(it =>
-      `<option value="${it.categoryId}">${getCategoryName(it.categoryId)} (${it.qtyRemaining} remaining)</option>`
+export function calcBatchPreview() {
+  const delivery = Number(document.getElementById('b-delivery')?.value||0);
+  let totalPacks = 0;
+  STATE.settings.packCategories.forEach(c=>{ totalPacks+=Number(document.getElementById('bq_'+c.id)?.value||0); });
+  const dpb = totalPacks>0?delivery/totalPacks:0;
+  STATE.settings.packCategories.forEach(c=>{
+    const qty  = Number(document.getElementById('bq_'+c.id)?.value||0);
+    const cost = Number(document.getElementById('bc_'+c.id)?.value||0);
+    const prev = document.getElementById('bprev_'+c.id);
+    if(prev && qty>0 && cost>0) prev.textContent=`Cost/pack: ${fmt(cost)} + delivery ${fmt(dpb)} = ${fmt(cost+dpb)}`;
+    else if(prev) prev.textContent='';
+  });
+}
+
+export async function submitBatch() {
+  const batchNo  = document.getElementById('b-no').value.trim();
+  const date     = document.getElementById('b-date').value;
+  const delivery = Number(document.getElementById('b-delivery').value||0);
+  const notes    = document.getElementById('b-notes').value;
+  if(!batchNo||!date){toast('Fill batch number and date',true);return;}
+
+  let totalPacks=0;
+  const items={};
+  STATE.settings.packCategories.forEach(c=>{
+    const qty  = Number(document.getElementById('bq_'+c.id)?.value||0);
+    const cost = Number(document.getElementById('bc_'+c.id)?.value||0);
+    if(qty>0) { totalPacks+=qty; items[c.id]={categoryId:c.id,qtyBought:qty,buyingCostPerPack:cost,qtySold:0,qtyWasted:0,qtyRemaining:qty,deliveryShare:0,totalCostPerPack:0}; }
+  });
+  if(!totalPacks){toast('Add at least one pack type',true);return;}
+
+  const dpb=totalPacks>0?delivery/totalPacks:0;
+  Object.keys(items).forEach(catId=>{
+    items[catId].deliveryShare    = dpb;
+    items[catId].totalCostPerPack = items[catId].buyingCostPerPack+dpb;
+  });
+
+  const btn=document.querySelector('#modal-batch .btn-primary');
+  btn.textContent='Saving…';btn.disabled=true;
+
+  const batch={batchNo,purchaseDate:date,deliveryCharge:delivery,totalPacks,items,notes,deleted:false,createdAt:nowISO(),createdBy:STATE.user.name,modifiedAt:nowISO(),modifiedBy:STATE.user.name};
+  const r=await DB.push('batches',batch);
+  toast('Batch saved!');
+  btn.textContent='Save Batch';btn.disabled=false;
+  document.getElementById('modal-batch').classList.remove('show');
+  await loadBatches();
+  renderInventory();
+}
+
+// ── BATCH WASTAGE ─────────────────────────────────────────────
+export function openBatchWastageModal(batchId) {
+  const b=STATE.batches.find(x=>x.id===batchId)||STATE.batches.find(x=>x.id===window._detailBatchId);
+  if(!b) return;
+  window._wasteBatchId=b.id;
+  const sel=document.getElementById('w-cat');
+  sel.innerHTML='<option value="">— Pack type —</option>'+
+    Object.values(b.items||{}).filter(it=>Number(it.qtyRemaining||0)>0).map(it=>
+      `<option value="${it.categoryId}">${getCatName(it.categoryId)} (${it.qtyRemaining} remaining)</option>`
     ).join('');
-  document.getElementById('w-qty').value   = '';
-  document.getElementById('w-note').value  = '';
-  document.getElementById('w-batch-no').textContent = b.batchNo;
+  document.getElementById('w-qty').value='';
+  document.getElementById('w-note').value='';
+  document.getElementById('modal-batch-detail').classList.remove('show');
   document.getElementById('modal-wastage').classList.add('show');
 }
 
-export async function submitWastage() {
-  const batchId = window._wastageTargetBatchId;
-  const catId   = document.getElementById('w-batch-cat').value;
-  const qty     = Number(document.getElementById('w-qty').value || 0);
-  const note    = document.getElementById('w-note').value.trim();
-  if (!catId || !qty || !note) { toast('Select pack type, quantity and note are required', true); return; }
-
-  const b  = batches.find(x => x.id === batchId);
-  const it = b?.items?.[catId];
-  if (!it) return;
-  if (qty > it.qtyRemaining) { toast(`Only ${it.qtyRemaining} packs remaining`, true); return; }
-
-  await confirm2(`Mark ${qty} packs of ${getCategoryName(catId)} as wastage?`, `Note: "${note}"\nThis cannot be undone.`, async () => {
-    const newRemaining = it.qtyRemaining - qty;
-    const newWasted    = (it.qtyWasted || 0) + qty;
-    await DB.update(`batches/${batchId}/items/${catId}`, {
-      qtyRemaining: newRemaining, qtyWasted: newWasted,
-    });
-    // Log wastage record
-    await DB.push('wastage', {
-      type: 'pack', batchId, batchNo: b.batchNo, categoryId: catId,
-      qty, note, cost: it.totalCostPerPack * qty,
-      createdAt: nowISO(), createdBy: currentUser.name,
-    });
-    await auditLog('CREATE', 'Wastage', batchId, null, `${qty} packs ${getCategoryName(catId)} — ${note}`);
-    document.getElementById('modal-wastage').classList.remove('show');
-    toast('Wastage recorded');
-    const data = await DB.get('batches');
-    batches = objToArr(data);
-    renderInventory();
+export async function submitBatchWastage() {
+  const catId=document.getElementById('w-cat').value;
+  const qty  =Number(document.getElementById('w-qty').value||0);
+  const note =document.getElementById('w-note').value.trim();
+  if(!catId||!qty||!note){toast('Fill all fields',true);return;}
+  const b=STATE.batches.find(x=>x.id===window._wasteBatchId);
+  const it=b?.items?.[catId];
+  if(!it||qty>Number(it.qtyRemaining||0)){toast(`Only ${it?.qtyRemaining||0} remaining`,true);return;}
+  const ok=await confirm2(`Mark ${qty} packs as wastage?`,`Batch: ${b.batchNo}\nNote: "${note}"`);
+  if(!ok) return;
+  await DB.multiUpdate({
+    [`batches/${b.id}/items/${catId}/qtyRemaining`]:Number(it.qtyRemaining)-qty,
+    [`batches/${b.id}/items/${catId}/qtyWasted`]:(Number(it.qtyWasted||0))+qty,
   });
+  await DB.push('wastage',{type:'pack',batchId:b.id,batchNo:b.batchNo,categoryId:catId,qty,note,cost:it.totalCostPerPack*qty,createdAt:nowISO(),createdBy:STATE.user.name});
+  toast('Wastage recorded');
+  document.getElementById('modal-wastage').classList.remove('show');
+  await loadBatches();
+  renderInventory();
 }
 
-// Expose to window
-window.updateBatchCostPreview = updateBatchCostPreview;
-window.openWastageModal       = openWastageModal;
-window.deleteBatch            = deleteBatch;
+window.calcBatchPreview=calcBatchPreview;

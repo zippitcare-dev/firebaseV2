@@ -539,3 +539,50 @@ body.light .bnav { background: rgba(255,255,255,.95); }
 /* ── SCROLLBAR ────────────────────────────────────────────── */
 ::-webkit-scrollbar { width: 3px; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }
+
+/* ── NUMBER INPUT — remove spinners ── */
+input[type=number]::-webkit-inner-spin-button,
+input[type=number]::-webkit-outer-spin-button { -webkit-appearance:none; margin:0; }
+input[type=number] { -moz-appearance:textfield; }
+
+/* ── DATE INPUT ── */
+input[type=date]::-webkit-calendar-picker-indicator { filter: invert(0.6); cursor:pointer; }
+
+/* ── SETTINGS ROW ── */
+.settings-row { display:flex;align-items:center;gap:8px;margin-bottom:8px;padding:8px 10px;background:var(--surface2);border-radius:var(--r8) }
+.settings-row span { flex:1;font-size:13px;color:var(--text) }
+.settings-row button { background:var(--red-d);color:var(--red);border:none;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer }
+
+/* ── PAY ROW ── */
+.pay-row { display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px }
+.pay-row:last-child { border-bottom:none }
+
+/* ── AUDIT ACTION BADGES ── */
+.a-create { background:var(--green-d);color:var(--green) }
+.a-update { background:var(--blue-d);color:var(--blue) }
+.a-delete { background:var(--red-d);color:var(--red) }
+
+/* ── SKEL ── */
+.skel { background:var(--border);border-radius:var(--r8);animation:skelAnim 1.4s ease infinite }
+@keyframes skelAnim { 0%,100%{opacity:.4}50%{opacity:.8} }
+
+/* ── FAB clearance — content ends before FAB ── */
+.content { padding-bottom: calc(var(--nav) + 80px); }
+
+/* ── TOAST ── */
+.toast { position:fixed;top:calc(var(--top)+10px);left:50%;transform:translateX(-50%) translateY(-80px);background:var(--surface);border:1px solid var(--border);border-radius:var(--r12);padding:10px 18px;font-size:13px;font-weight:700;color:var(--text);z-index:999;box-shadow:0 4px 24px rgba(0,0,0,.4);transition:transform .3s cubic-bezier(.34,1.2,.64,1);white-space:nowrap;display:flex;align-items:center;gap:8px }
+.toast.show { transform:translateX(-50%) translateY(0) }
+.toast.toast-err { background:var(--red-d);color:var(--red) }
+
+/* ── BATCH DETAIL MODAL ── */
+#bd-no-delete-msg { font-size:12px;color:var(--amber);text-align:center;padding:6px 0 }
+
+/* ── LABELS PAGE ── */
+#pg-labels .card { cursor:default }
+
+/* ── PROFIT PAGE chips gap ── */
+#pr-period-chips { margin-bottom:6px }
+
+/* ── STAT GRID overflow fix ── */
+.stat-grid { display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px }
+.inv-cat-grid { display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin-bottom:14px }
