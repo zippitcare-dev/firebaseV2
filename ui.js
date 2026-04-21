@@ -1,46 +1,62 @@
-// ui.js — Shared UI utilities: toast, confirm, modal helpers
+import { STATE } from './state.js';
+
 let toastTimer = null;
-
-export function toast(msg, isErr=false) {
-  if (!msg) return;
-  const t = document.getElementById('toast');
-  document.getElementById('toast-msg').textContent = msg;
-  t.className = 'toast show' + (isErr?' toast-err':'');
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(()=>{ t.classList.remove('show'); }, 3000);
+export function toast(msg, kind='') {
+  if (!STATE.user) return;
+  const el = document.getElementById('toast');
+  el.className = 'toast' + (kind ? ' ' + kind : '');
+  el.textContent = msg;
+  requestAnimationFrame(() => el.classList.add('show'));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
 }
 
-export function confirm2(title, msg) {
-  return new Promise(resolve => {
-    document.getElementById('confirm-title').textContent = title;
-    document.getElementById('confirm-msg').textContent   = msg;
-    const modal = document.getElementById('confirm-modal');
-    modal.classList.add('show');
-    window.__confirmResolve = (val) => { modal.classList.remove('show'); resolve(val); };
+let confirmResolver = null;
+let confirmNeedsNote = false;
+export function confirmDialog({ title='Are you sure?', message='', okText='Confirm', danger=true, requireNote=false } = {}) {
+  return new Promise((resolve) => {
+    confirmResolver = resolve;
+    confirmNeedsNote = requireNote;
+    document.getElementById('confirmTitle').textContent = title;
+    document.getElementById('confirmMsg').textContent = message;
+    const ok = document.getElementById('confirmOk');
+    ok.textContent = okText;
+    ok.className = danger ? 'btn-danger' : 'btn-primary';
+    document.getElementById('confirmNoteWrap').classList.toggle('hidden', !requireNote);
+    document.getElementById('confirmNote').value = '';
+    document.getElementById('confirm').classList.remove('hidden');
   });
 }
+window.confirmCancel = () => {
+  document.getElementById('confirm').classList.add('hidden');
+  if (confirmResolver) { confirmResolver({ ok:false }); confirmResolver = null; }
+};
+window.confirmOk = () => {
+  const note = document.getElementById('confirmNote').value.trim();
+  if (confirmNeedsNote && !note) { toast('Note required', 'error'); return; }
+  document.getElementById('confirm').classList.add('hidden');
+  if (confirmResolver) { confirmResolver({ ok:true, note }); confirmResolver = null; }
+};
 
-export function openModal(id)  { document.getElementById(id)?.classList.add('show'); }
-export function closeModal(id) { document.getElementById(id)?.classList.remove('show'); }
+export function openModal(html) {
+  const mount = document.getElementById('modalMount');
+  mount.innerHTML = `<div class="modal-backdrop" id="curModal" onclick="if(event.target===this)closeModal()">${html}</div>`;
+}
+export function closeModal() {
+  document.getElementById('modalMount').innerHTML = '';
+}
+window.closeModal = closeModal;
 
-export function closeOnBackdrop() {
-  document.querySelectorAll('.modal-bg').forEach(m => {
-    m.addEventListener('click', e => { if (e.target === m) m.classList.remove('show'); });
-  });
+export function setPageTitle(t) { document.getElementById('pageTitle').textContent = t; }
+
+export function skeleton(n=3) {
+  return Array.from({length:n}, () => '<div class="skeleton"></div>').join('');
 }
 
-export function chipListener(containerSelector, onChange) {
-  document.querySelectorAll(containerSelector+' .chip-f').forEach(ch => {
-    ch.addEventListener('click', () => {
-      document.querySelectorAll(containerSelector+' .chip-f').forEach(x=>x.classList.remove('on'));
-      ch.classList.add('on');
-      onChange(ch.dataset);
-    });
-  });
+export function empty(icon, msg, sub='') {
+  return `<div class="empty"><div class="ico">${icon}</div><div class="msg">${msg}</div>${sub?`<div class="sub">${sub}</div>`:''}</div>`;
 }
 
-export function buildSelect(el, options) {
-  // options: [{value, label}]
-  if (!el) return;
-  el.innerHTML = options.map(o=>`<option value="${o.value}">${o.label}</option>`).join('');
+export function escapeHtml(s) {
+  return String(s||'').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 }

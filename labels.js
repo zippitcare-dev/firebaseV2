@@ -1,156 +1,159 @@
-// labels.js
-import { DB, fmt, today, nowISO } from './firebase.js';
-import { STATE } from './state.js';
-import { toast, confirm2 } from './ui.js';
-import { getCatName, getSheet } from './settings.js';
-import { getLabelsRemaining, getPacksReady, getMinPacksReady, loadClients, renderClients } from './clients.js';
-import { colorFor, initials } from './firebase.js';
+import { DB, nowISO, fmt } from './firebase.js';
+import { STATE, emit } from './state.js';
+import { toast, openModal, closeModal, confirmDialog, setPageTitle, empty, escapeHtml } from './ui.js';
+import { getCategory, getLabelSheet } from './settings.js';
+import { logAudit } from './audit.js';
+
+let lSort = 'low'; // az | low | high
+
+export function packsReady(client, catId) {
+  const cat = getCategory(catId); if (!cat) return 0;
+  const lab = client.labels?.[catId] || { totalLabels:0, labelsUsed:0, labelsWasted:0 };
+  const remaining = Math.max(0, (lab.totalLabels||0) - (lab.labelsUsed||0) - (lab.labelsWasted||0));
+  return Math.floor(remaining / Math.max(1, cat.bottlesPerPack));
+}
+export function lowLabelClients() {
+  const limit = STATE.settings.lowLabelAlertPacks ?? 5;
+  const list = [];
+  STATE.clients.filter(c=>c.active!==false).forEach(c => {
+    Object.entries(c.categories||{}).forEach(([cid]) => {
+      const ready = packsReady(c, cid);
+      if (ready <= limit) list.push({ client:c, catId:cid, ready });
+    });
+  });
+  return list;
+}
 
 export function renderLabels() {
-  const sort = document.querySelector('#lbl-chips .chip-f.on')?.dataset.s||'alpha';
+  setPageTitle('Labels');
+  const c = document.getElementById('content');
+  const clients = STATE.clients.filter(x=>x.active!==false && x.categories && Object.keys(x.categories).length);
+  const enriched = clients.map(cl => {
+    const cats = Object.keys(cl.categories||{});
+    const minReady = cats.reduce((m,cid) => Math.min(m, packsReady(cl, cid)), Infinity);
+    return { cl, minReady: isFinite(minReady)?minReady:0, cats };
+  });
+  if (lSort==='az') enriched.sort((a,b)=>a.cl.name.localeCompare(b.cl.name));
+  else if (lSort==='low') enriched.sort((a,b)=>a.minReady-b.minReady);
+  else enriched.sort((a,b)=>b.minReady-a.minReady);
+  const limit = STATE.settings.lowLabelAlertPacks ?? 5;
+  c.innerHTML = `
+    <div class="chips">
+      <button class="chip ${lSort==='az'?'active':''}" onclick="setLSort('az')">A → Z</button>
+      <button class="chip ${lSort==='low'?'active':''}" onclick="setLSort('low')">Low → High</button>
+      <button class="chip ${lSort==='high'?'active':''}" onclick="setLSort('high')">High → Low</button>
+    </div>
+    ${enriched.length ? enriched.map(({cl,cats}) => {
+      const lines = cats.map(cid => {
+        const cat = getCategory(cid); if (!cat) return '';
+        const ready = packsReady(cl, cid);
+        const warn = ready <= limit;
+        return `<span style="color:${warn?'var(--red)':'var(--text2)'}">${escapeHtml(cat.model+' '+cat.size)}: ${ready} packs${warn?' ⚠️':''}</span>`;
+      }).filter(Boolean).join(' · ');
+      return `<div class="card" onclick="openLabelDetail('${cl.id}')">
+        <div class="t">${escapeHtml(cl.name)}</div>
+        <div class="s" style="margin-top:4px">${lines}</div>
+      </div>`;
+    }).join('') : empty('🏷️','No clients with categories yet')}
+  `;
+}
+window.setLSort = (k) => { lSort = k; renderLabels(); };
 
-  let list = STATE.clients.filter(c=>c.active!==false && Object.keys(c.categories||{}).length>0);
-
-  // Sort
-  if(sort==='alpha')   list.sort((a,b)=>a.name.localeCompare(b.name));
-  if(sort==='low')     list.sort((a,b)=>getMinPacksReady(a)-getMinPacksReady(b));
-  if(sort==='high')    list.sort((a,b)=>getMinPacksReady(b)-getMinPacksReady(a));
-
-  const el=document.getElementById('lbl-list');
-  const threshold=STATE.settings.lowLabelAlertPacks||5;
-
-  if(!list.length){
-    el.innerHTML='<div class="empty"><div class="empty-icon">🏷️</div><div class="empty-text">No clients yet</div><div class="empty-sub">Add clients first</div></div>';
-    return;
-  }
-
-  el.innerHTML='';
-  list.forEach(c=>{
-    const cats=Object.keys(c.categories||{});
-    const card=document.createElement('div');
-    card.className='card';
-
-    let catHtml='';
-    cats.forEach(catId=>{
-      const remaining=getLabelsRemaining(c,catId);
-      const ready=getPacksReady(c,catId);
-      const total=Number(c.labels?.[catId]?.totalLabels||0);
-      const pct=total>0?Math.min(100,(remaining/total)*100):0;
-      const sheet=getSheet(catId);
-      const isLow=ready<=threshold;
-      catHtml+=`
-        <div style="background:var(--surface2);border-radius:10px;padding:12px;margin-bottom:8px">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-            <span style="font-size:13px;font-weight:700">${getCatName(catId)}</span>
-            <span class="badge ${isLow?'b-red':ready<50?'b-amber':'b-green'}">${ready} packs ready${isLow?' ⚠️':''}</span>
-          </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:8px;font-size:11px;text-align:center">
-            <div style="background:var(--surface);border-radius:7px;padding:6px">
-              <div style="color:var(--text2)">Total Labels</div><div style="font-weight:800">${remaining}</div>
+window.openLabelDetail = (clientId) => {
+  const cl = STATE.clients.find(c=>c.id===clientId); if (!cl) return;
+  const cats = Object.keys(cl.categories||{});
+  openModal(`
+    <div class="modal">
+      <div class="modal-header"><div class="modal-title">${escapeHtml(cl.name)} — Labels</div><button class="modal-close" onclick="closeModal()">×</button></div>
+      <div class="modal-body">
+        ${cats.map(cid => {
+          const cat = getCategory(cid); if (!cat) return '';
+          const lab = cl.labels?.[cid] || { totalLabels:0, sheetsAdded:0, labelsUsed:0, labelsWasted:0 };
+          const used = lab.labelsUsed||0, wasted = lab.labelsWasted||0, total = lab.totalLabels||0;
+          const remain = Math.max(0, total - used - wasted);
+          const ready = packsReady(cl, cid);
+          const pct = total ? (used+wasted)/total*100 : 0;
+          const sheet = getLabelSheet(cid);
+          return `<div class="card">
+            <div class="card-row"><div class="t">${escapeHtml(cat.model+' '+cat.size)}</div><span class="pill ${ready<=(STATE.settings.lowLabelAlertPacks||5)?'red':'green'}">${ready} packs ready</span></div>
+            <div class="kv"><span class="k">Total labels</span><span class="v">${total}</span></div>
+            <div class="kv"><span class="k">Used</span><span class="v">${used}</span></div>
+            <div class="kv"><span class="k">Wasted</span><span class="v">${wasted}</span></div>
+            <div class="kv"><span class="k">Remaining</span><span class="v">${remain}</span></div>
+            <div class="kv"><span class="k">Sheets added</span><span class="v">${lab.sheetsAdded||0}${sheet?` × ${sheet.labelsPerSheet}/sheet`:''}</span></div>
+            <div class="progress ${pct>80?'danger':pct>60?'warn':''}"><div style="width:${pct}%"></div></div>
+            <div class="row-actions">
+              <button class="btn-secondary" onclick="addSheets('${clientId}','${cid}')">+ Add sheets</button>
+              <button class="btn-danger" onclick="labelWastage('${clientId}','${cid}')">Wastage</button>
             </div>
-            <div style="background:var(--surface);border-radius:7px;padding:6px">
-              <div style="color:var(--text2)">Used</div><div style="font-weight:800;color:var(--accent)">${c.labels?.[catId]?.labelsUsed||0}</div>
-            </div>
-            <div style="background:var(--surface);border-radius:7px;padding:6px">
-              <div style="color:var(--text2)">Wasted</div><div style="font-weight:800;color:var(--red)">${c.labels?.[catId]?.labelsWasted||0}</div>
-            </div>
-          </div>
-          <div style="height:5px;background:var(--border);border-radius:99px;overflow:hidden;margin-bottom:8px">
-            <div style="height:100%;width:${pct}%;background:${pct>50?'var(--green)':pct>20?'var(--amber)':'var(--red)'};border-radius:99px;transition:width .5s"></div>
-          </div>
-          <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text2);margin-bottom:10px">
-            <span>${c.labels?.[catId]?.sheetsAdded||0} sheets · ${sheet?sheet.labelsPerSheet:'?'} labels/sheet</span>
-            <span>₹${sheet?sheet.pricePerSheet:'?'}/sheet</span>
-          </div>
-          <div style="display:flex;gap:8px">
-            <button class="btn-sm" style="flex:1" onclick="window.openAddSheetModal('${c.id}','${catId}')">+ Add Sheets</button>
-            <button class="btn-sm" style="flex:1;background:var(--red-d);color:var(--red);border:1px solid rgba(255,77,109,.2)" onclick="window.openLabelWastageModal('${c.id}','${catId}')">Mark Wastage</button>
-          </div>
-        </div>`;
-    });
-
-    card.innerHTML=`
-      <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
-        <div class="li-av" style="background:${colorFor(c.id)}">${initials(c.name)}</div>
-        <div><div style="font-size:15px;font-weight:800">${c.name}</div><div style="font-size:12px;color:var(--text2)">📍${c.location||'—'}</div></div>
+          </div>`;
+        }).join('')}
       </div>
-      ${catHtml}`;
-    el.appendChild(card);
-  });
-}
+    </div>
+  `);
+};
 
-// ── ADD SHEETS MODAL ──────────────────────────────────────────
-export function openAddSheetModal(clientId,catId) {
-  window._sheetCliId=clientId;
-  window._sheetCatId=catId;
-  const c=STATE.clients.find(x=>x.id===clientId);
-  const sheet=getSheet(catId);
-  document.getElementById('sheet-cat-name').textContent=getCatName(catId);
-  document.getElementById('sheet-client-name').textContent=c?.name||'';
-  document.getElementById('sheet-info').textContent=sheet
-    ?`${sheet.labelsPerSheet} labels/sheet · ₹${sheet.pricePerSheet}/sheet`
-    :'No sheet configured in Settings for this category';
-  document.getElementById('add-sheet-count').value='';
-  document.getElementById('modal-add-sheets').classList.add('show');
-}
-
-export async function submitAddSheets() {
-  const cliId=window._sheetCliId;
-  const catId=window._sheetCatId;
-  const count=Number(document.getElementById('add-sheet-count').value||0);
-  if(!count||count<=0){toast('Enter sheet count',true);return;}
-  const sheet=getSheet(catId);
-  if(!sheet){toast('No label sheet configured for this category in Settings',true);return;}
-  const c=STATE.clients.find(x=>x.id===cliId);
-  const existing=c?.labels?.[catId]||{totalLabels:0,sheetsAdded:0,labelsUsed:0,labelsWasted:0};
-  const newLabels=count*sheet.labelsPerSheet;
-  const ok=await confirm2(`Add ${count} sheets?`,`This adds ${newLabels} labels for ${getCatName(catId)} — ${c?.name}`);
-  if(!ok) return;
-  await DB.update(`clients/${cliId}/labels/${catId}`,{
-    totalLabels:(Number(existing.totalLabels||0))+newLabels,
-    sheetsAdded:(Number(existing.sheetsAdded||0))+count,
-    labelsUsed:Number(existing.labelsUsed||0),
-    labelsWasted:Number(existing.labelsWasted||0),
-  });
-  toast(`Added ${newLabels} labels!`);
-  document.getElementById('modal-add-sheets').classList.remove('show');
-  await loadClients();
-  renderLabels();
-}
-
-// ── LABEL WASTAGE ─────────────────────────────────────────────
-export function openLabelWastageModal(clientId,catId) {
-  window._lwCliId=clientId;
-  window._lwCatId=catId;
-  const c=STATE.clients.find(x=>x.id===clientId);
-  const remaining=getLabelsRemaining(c,catId);
-  document.getElementById('lw-cat-name').textContent=getCatName(catId);
-  document.getElementById('lw-client-name').textContent=c?.name||'';
-  document.getElementById('lw-remaining').textContent=remaining+' labels remaining';
-  document.getElementById('lw-qty').value='';
-  document.getElementById('lw-note').value='';
-  document.getElementById('modal-label-wastage').classList.add('show');
-}
-
-export async function submitLabelWastage() {
-  const cliId=window._lwCliId;
-  const catId=window._lwCatId;
-  const qty=Number(document.getElementById('lw-qty').value||0);
-  const note=document.getElementById('lw-note').value.trim();
-  if(!qty||!note){toast('Enter quantity and reason',true);return;}
-  const c=STATE.clients.find(x=>x.id===cliId);
-  const remaining=getLabelsRemaining(c,catId);
-  if(qty>remaining){toast(`Only ${remaining} labels remaining`,true);return;}
-  const ok=await confirm2(`Mark ${qty} labels as wastage?`,`Note: "${note}"`);
-  if(!ok) return;
-  const existing=c?.labels?.[catId]||{};
-  await DB.update(`clients/${cliId}/labels/${catId}`,{labelsWasted:(Number(existing.labelsWasted||0))+qty});
-  await DB.push('wastage',{type:'label',clientId:cliId,clientName:c?.name,categoryId:catId,qty,note,createdAt:nowISO(),createdBy:STATE.user.name});
-  toast('Label wastage recorded');
-  document.getElementById('modal-label-wastage').classList.remove('show');
-  await loadClients();
-  renderLabels();
-}
-
-window.openAddSheetModal=openAddSheetModal;
-window.openLabelWastageModal=openLabelWastageModal;
+window.addSheets = (clientId, catId) => {
+  const sheet = getLabelSheet(catId);
+  openModal(`
+    <div class="modal">
+      <div class="modal-header"><div class="modal-title">Add label sheets</div><button class="modal-close" onclick="closeModal()">×</button></div>
+      <div class="modal-body">
+        <div class="kv"><span class="k">Labels per sheet</span><span class="v">${sheet?.labelsPerSheet||'—'}</span></div>
+        <label class="lbl">Number of sheets</label>
+        <input id="ashCount" type="number" inputmode="numeric" placeholder="0" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeModal()">Cancel</button>
+        <button class="btn-primary" onclick="submitAddSheets('${clientId}','${catId}')">Add</button>
+      </div>
+    </div>
+  `);
+};
+window.submitAddSheets = async (clientId, catId) => {
+  const n = Number(document.getElementById('ashCount').value)||0;
+  if (n<=0) return toast('Enter sheet count','error');
+  const sheet = getLabelSheet(catId); if (!sheet) return toast('No sheet config','error');
+  const cl = STATE.clients.find(c=>c.id===clientId);
+  const lab = cl.labels?.[catId] || { totalLabels:0, sheetsAdded:0, labelsUsed:0, labelsWasted:0 };
+  lab.sheetsAdded = (lab.sheetsAdded||0) + n;
+  lab.totalLabels = (lab.totalLabels||0) + n*Number(sheet.labelsPerSheet||0);
+  await DB.update('clients/'+clientId+'/labels/'+catId, lab);
+  await logAudit('UPDATE','clients/labels',clientId, `+${n} sheets ${catId}`);
+  closeModal(); emit('data-changed'); toast('Sheets added','success');
+};
+window.labelWastage = (clientId, catId) => {
+  openModal(`
+    <div class="modal">
+      <div class="modal-header"><div class="modal-title">Label wastage</div><button class="modal-close" onclick="closeModal()">×</button></div>
+      <div class="modal-body">
+        <label class="lbl">Number of labels wasted</label>
+        <input id="lwQty" type="number" inputmode="numeric" placeholder="0" />
+        <label class="lbl">Reason</label>
+        <textarea id="lwNote" rows="2" placeholder="why?"></textarea>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeModal()">Cancel</button>
+        <button class="btn-danger" onclick="submitLabelWastage('${clientId}','${catId}')">Confirm</button>
+      </div>
+    </div>
+  `);
+};
+window.submitLabelWastage = async (clientId, catId) => {
+  const qty = Number(document.getElementById('lwQty').value)||0;
+  const note = document.getElementById('lwNote').value.trim();
+  if (!qty || !note) return toast('Qty & reason required','error');
+  const r = await confirmDialog({ title:'Confirm wastage?', message:`${qty} labels marked wasted.` });
+  if (!r.ok) return;
+  const cl = STATE.clients.find(c=>c.id===clientId);
+  const lab = cl.labels?.[catId] || { totalLabels:0, sheetsAdded:0, labelsUsed:0, labelsWasted:0 };
+  const remain = (lab.totalLabels||0) - (lab.labelsUsed||0) - (lab.labelsWasted||0);
+  if (qty > remain) return toast('More than remaining','error');
+  lab.labelsWasted = (lab.labelsWasted||0) + qty;
+  const sheet = getLabelSheet(catId);
+  const cost = sheet ? (sheet.pricePerSheet/Math.max(1,sheet.labelsPerSheet))*qty : 0;
+  await DB.update('clients/'+clientId+'/labels/'+catId, lab);
+  await DB.push('wastage', { type:'label', clientId, categoryId:catId, qty, note, cost, createdAt:nowISO(), createdBy:STATE.user.name });
+  await logAudit('CREATE','wastage', clientId, `${qty} labels (${note})`);
+  closeModal(); emit('data-changed'); toast('Wastage logged','success');
+};

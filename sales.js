@@ -1,270 +1,255 @@
-// sales.js
-import { DB, objToArr, fmt, today, nowISO, colorFor, initials } from './firebase.js';
-import { STATE } from './state.js';
-import { toast, confirm2 } from './ui.js';
-import { getCatName, labelCostPerPack } from './settings.js';
-import { isBatchSoldOut } from './batches.js';
-import { getLabelsRemaining } from './clients.js';
+import { DB, objToArr, nowISO, today, fmt } from './firebase.js';
+import { STATE, emit } from './state.js';
+import { toast, openModal, closeModal, confirmDialog, setPageTitle, empty, escapeHtml } from './ui.js';
+import { activeBatches } from './batches.js';
+import { getCategory, labelCostPerPack } from './settings.js';
+import { logAudit } from './audit.js';
+
+let salesFilter = 'all'; // all|paid|partial|pending
 
 export async function loadSales() {
   const data = await DB.get('sales');
-  STATE.sales = objToArr(data);
+  STATE.sales = objToArr(data).filter(s => !s.deleted);
+  return STATE.sales;
 }
 
-// ── RENDER ───────────────────────────────────────────────────
 export function renderSales() {
-  const filter=document.querySelector('#sale-chips .chip-f.on')?.dataset.s||'';
-  let list=filter?STATE.sales.filter(s=>s.paymentStatus===filter):[...STATE.sales];
-  list.sort((a,b)=>b.saleDate>a.saleDate?1:-1);
+  setPageTitle('Sales');
+  const c = document.getElementById('content');
+  let list = STATE.sales.slice().sort((a,b)=>(b.saleDate||'').localeCompare(a.saleDate||''));
+  if (salesFilter!=='all') list = list.filter(s => s.paymentStatus===salesFilter);
 
-  const rev =list.reduce((s,r)=>s+Number(r.totalRevenue||0),0);
-  const pend=list.reduce((s,r)=>s+Number(r.amountPending||0),0);
-  document.getElementById('sale-rev').textContent =fmt(rev);
-  document.getElementById('sale-pend').textContent=fmt(pend);
-  document.getElementById('sale-count').textContent=list.length+' Sales';
+  const totalRev = list.reduce((s,x)=>s+Number(x.totalRevenue||0),0);
+  const totalPend = list.reduce((s,x)=>s+Number(x.amountPending||0),0);
 
-  const el=document.getElementById('sale-list');
-  if(!list.length){
-    el.innerHTML='<div class="empty"><div class="empty-icon">🧾</div><div class="empty-text">No sales yet</div><div class="empty-sub">Tap + to record a sale</div></div>';
-    return;
-  }
-  el.innerHTML='<div class="card">';
-  list.forEach(s=>{
-    const badge=s.paymentStatus==='paid'?'b-green':s.paymentStatus==='partial'?'b-amber':'b-red';
-    const badgeText=s.paymentStatus==='paid'?'Paid':s.paymentStatus==='partial'?'Partial':'Pending';
-    el.innerHTML+=`<div class="li" onclick="window.openSaleDetail('${s.id}')" style="cursor:pointer">
-      <div class="li-av" style="background:${colorFor(s.clientId||'x')}">${initials(s.clientName||'?')}</div>
-      <div class="li-info">
-        <div class="li-name">${s.clientName||s.clientId}</div>
-        <div class="li-sub">${s.saleDate} · Batch: ${s.batchNo||'—'} · ${s.totalPacks||0} packs</div>
+  c.innerHTML = `
+    <div class="chips">
+      ${['all','paid','partial','pending'].map(k => `<button class="chip ${salesFilter===k?'active':''}" onclick="setSalesFilter('${k}')">${k[0].toUpperCase()+k.slice(1)}</button>`).join('')}
+    </div>
+    <div class="stat-grid">
+      <div class="stat"><div class="l">Revenue</div><div class="v green">${fmt(totalRev)}</div></div>
+      <div class="stat"><div class="l">Pending</div><div class="v red">${fmt(totalPend)}</div></div>
+    </div>
+    <div class="section-h"><h3>${list.length} sale(s)</h3></div>
+    ${list.length ? list.map(s => `
+      <div class="card" onclick="openSaleDetail('${s.id}')">
+        <div class="card-row">
+          <div>
+            <div class="t">${escapeHtml(s.clientName)}</div>
+            <div class="s">${escapeHtml(s.saleDate)} · ${s.totalPacks} packs · ${fmt(s.totalRevenue)}</div>
+          </div>
+          <span class="pill ${s.paymentStatus==='paid'?'green':s.paymentStatus==='partial'?'amber':'red'}">${s.paymentStatus}</span>
+        </div>
       </div>
-      <div class="li-right">
-        <div class="li-amt">${fmt(s.totalRevenue)}</div>
-        <span class="badge ${badge}">${badgeText}</span>
+    `).join('') : empty('🧾','No sales','Tap + to record a sale')}
+  `;
+}
+window.setSalesFilter = (k) => { salesFilter = k; renderSales(); };
+
+export function openSaleForm(id=null) {
+  const s = id ? STATE.sales.find(x=>x.id===id) : null;
+  const batches = activeBatches();
+  if (!batches.length) return toast('No active batches available','error');
+  const clients = STATE.clients.filter(c=>c.active!==false);
+  if (!clients.length) return toast('Add a client first','error');
+  openModal(`
+    <div class="modal">
+      <div class="modal-header"><div class="modal-title">${id?'Edit Sale':'New Sale'}</div><button class="modal-close" onclick="closeModal()">×</button></div>
+      <div class="modal-body">
+        <label class="lbl">Client</label>
+        <select id="sCli" onchange="renderSaleLines()">${clients.map(c=>`<option value="${c.id}" ${s?.clientId===c.id?'selected':''}>${escapeHtml(c.name)}</option>`).join('')}</select>
+        <label class="lbl">Batch</label>
+        <select id="sBat" onchange="renderSaleLines()">${batches.map(b=>`<option value="${b.id}" ${s?.batchId===b.id?'selected':''}>Batch #${escapeHtml(b.batchNo)} (${escapeHtml(b.purchaseDate||'')})</option>`).join('')}</select>
+        <label class="lbl">Sale date</label>
+        <input id="sDate" type="date" value="${s?.saleDate||today()}" />
+        <div id="sLines" class="section-h" style="display:block"><h3>Items</h3></div>
+        <div id="saleLines"></div>
+        <label class="lbl">Amount paid now (₹)</label>
+        <input id="sPaid" type="number" inputmode="numeric" value="${s?.amountPaid||0}" />
+        <div class="kv"><span class="k">Total revenue</span><span class="v" id="sRev">₹0</span></div>
+        <div class="kv"><span class="k">Pending</span><span class="v" id="sPend">₹0</span></div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeModal()">Cancel</button>
+        <button class="btn-primary" onclick="submitSale('${id||''}')">${id?'Save':'Record Sale'}</button>
+      </div>
+    </div>
+  `);
+  if (s) window.__editSale = s; else window.__editSale = null;
+  window.renderSaleLines();
+  document.getElementById('sPaid').addEventListener('input', updateSaleTotals);
+}
+
+window.renderSaleLines = () => {
+  const cliId = document.getElementById('sCli').value;
+  const batId = document.getElementById('sBat').value;
+  const cli = STATE.clients.find(c=>c.id===cliId);
+  const bat = STATE.batches.find(b=>b.id===batId);
+  const s = window.__editSale;
+  const cats = bat ? Object.values(bat.items||{}) : [];
+  const html = cats.map(it => {
+    const cat = getCategory(it.categoryId); if (!cat) return '';
+    const cliPrice = cli?.categories?.[it.categoryId]?.sellingPrice || '';
+    const editQty = s?.items?.[it.categoryId]?.qty || '';
+    const editPrice = s?.items?.[it.categoryId]?.sellingPrice || cliPrice;
+    return `<div class="batch-cat">
+      <div style="display:flex;justify-content:space-between;align-items:center"><b>${escapeHtml(cat.model+' '+cat.size)}</b><span style="color:var(--text2);font-size:12px">${it.qtyRemaining||0} left · cost ${fmt(it.totalCostPerPack)}</span></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px">
+        <div><label class="lbl">Qty</label><input data-cat="${it.categoryId}" data-f="qty" type="number" inputmode="numeric" max="${it.qtyRemaining||0}" value="${editQty}" placeholder="0" oninput="updateSaleTotals()" /></div>
+        <div><label class="lbl">Price ₹/pack</label><input data-cat="${it.categoryId}" data-f="price" type="number" inputmode="numeric" value="${editPrice}" oninput="updateSaleTotals()" /></div>
       </div>
     </div>`;
+  }).join('');
+  document.getElementById('saleLines').innerHTML = html || '<div class="s" style="color:var(--text2);padding:8px 0">Batch has no remaining items</div>';
+  updateSaleTotals();
+};
+window.updateSaleTotals = () => {
+  let rev = 0;
+  document.querySelectorAll('#saleLines input[data-cat]').forEach(()=>{}); // noop
+  const groups = {};
+  document.querySelectorAll('#saleLines input[data-cat]').forEach(inp => {
+    const cid = inp.dataset.cat; groups[cid] = groups[cid]||{};
+    groups[cid][inp.dataset.f] = Number(inp.value)||0;
   });
-  el.innerHTML+='</div>';
+  Object.values(groups).forEach(g => { rev += (g.qty||0)*(g.price||0); });
+  const paid = Number(document.getElementById('sPaid').value)||0;
+  const pend = Math.max(0, rev - paid);
+  document.getElementById('sRev').textContent = fmt(rev);
+  document.getElementById('sPend').textContent = fmt(pend);
+};
 
-  document.querySelectorAll('#sale-chips .chip-f').forEach(ch=>{
-    ch.onclick=()=>{document.querySelectorAll('#sale-chips .chip-f').forEach(x=>x.classList.remove('on'));ch.classList.add('on');renderSales();};
+window.submitSale = async (id) => {
+  const cliId = document.getElementById('sCli').value;
+  const batId = document.getElementById('sBat').value;
+  const saleDate = document.getElementById('sDate').value;
+  const paidIn = Number(document.getElementById('sPaid').value)||0;
+  const cli = STATE.clients.find(c=>c.id===cliId);
+  const bat = STATE.batches.find(b=>b.id===batId);
+  if (!cli || !bat || !saleDate) return toast('Missing data','error');
+  const groups = {};
+  document.querySelectorAll('#saleLines input[data-cat]').forEach(inp => {
+    const cid = inp.dataset.cat; groups[cid] = groups[cid]||{ categoryId:cid };
+    groups[cid][inp.dataset.f] = Number(inp.value)||0;
   });
-  updateSaleDot();
-}
-
-export function updateSaleDot() {
-  const has=STATE.sales.some(s=>s.paymentStatus!=='paid'&&Number(s.amountPending||0)>0);
-  document.getElementById('sale-dot').classList.toggle('show',has);
-}
-
-// ── OPEN SALE MODAL ───────────────────────────────────────────
-export function openSaleModal() {
-  // Clients
-  const cSel=document.getElementById('s-client');
-  cSel.innerHTML='<option value="">— Select client —</option>';
-  STATE.clients.forEach(c=>cSel.innerHTML+=`<option value="${c.id}">${c.name}</option>`);
-
-  // Only active batches
-  const bSel=document.getElementById('s-batch');
-  bSel.innerHTML='<option value="">— Select batch —</option>';
-  [...STATE.batches].filter(b=>!b.deleted&&!isBatchSoldOut(b)).reverse().forEach(b=>{
-    const rem=Object.values(b.items||{}).reduce((s,it)=>s+Number(it.qtyRemaining||0),0);
-    bSel.innerHTML+=`<option value="${b.id}">${b.batchNo} (${rem} packs left)</option>`;
-  });
-
-  document.getElementById('s-date').value=today();
-  document.getElementById('s-pay-status').value='paid';
-  document.getElementById('s-paid-wrap').style.display='none';
-  document.getElementById('sale-pack-rows').innerHTML='<div style="color:var(--text3);font-size:13px;padding:12px 0">Select client and batch to continue</div>';
-  document.getElementById('s-enterer').textContent=STATE.user.name;
-  document.getElementById('s-ts').textContent=new Date().toLocaleString('en-IN');
-  resetSaleCalc();
-  document.getElementById('modal-sale').classList.add('show');
-}
-
-export function loadSalePackRows() {
-  const clientId=document.getElementById('s-client').value;
-  const batchId =document.getElementById('s-batch').value;
-  if(!clientId||!batchId){resetSaleCalc();return;}
-  const c=STATE.clients.find(x=>x.id===clientId);
-  const b=STATE.batches.find(x=>x.id===batchId);
-  if(!c||!b) return;
-
-  const rows=[];
-  Object.entries(c.categories||{}).forEach(([catId,cat])=>{
-    const bItem=b.items?.[catId];
-    if(!bItem||Number(bItem.qtyRemaining||0)<=0) return;
-    rows.push({catId,cat,bItem});
-  });
-
-  if(!rows.length){
-    document.getElementById('sale-pack-rows').innerHTML='<div style="color:var(--text3);font-size:13px;padding:12px 0">No matching pack types between this client and batch</div>';
-    return;
-  }
-
-  const el=document.getElementById('sale-pack-rows');
-  el.innerHTML='';
-  rows.forEach(({catId,cat,bItem})=>{
-    const lblCost=labelCostPerPack(catId);
-    const totalCost=Number(bItem.totalCostPerPack||0)+lblCost;
-    const profit=cat.sellingPrice-totalCost;
-    el.innerHTML+=`
-      <div class="pack-card">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px">
-          <div style="font-size:14px;font-weight:700">${getCatName(catId)}</div>
-          <div style="text-align:right;font-size:11px">
-            <div>Sell: <span style="color:var(--green);font-weight:700">${fmt(cat.sellingPrice)}/pack</span></div>
-            <div>Cost: <span style="font-weight:700">${fmt(totalCost)}/pack</span></div>
-            <div style="color:${profit>=0?'var(--green)':'var(--red)'};font-weight:700">Profit: ${fmt(profit)}/pack</div>
-          </div>
-        </div>
-        <label class="form-label">Qty (max ${bItem.qtyRemaining} packs)</label>
-        <input class="pack-input" type="number" inputmode="numeric" min="0" max="${bItem.qtyRemaining}"
-          placeholder="0" id="sq_${catId}"
-          data-sell="${cat.sellingPrice}"
-          data-bcost="${bItem.totalCostPerPack}"
-          data-lcost="${lblCost}"
-          oninput="window.calcSaleTotal()"/>
-        <div style="font-size:11px;color:var(--text2);margin-top:6px">
-          Batch: ${fmt(bItem.totalCostPerPack)}/pack + Labels: ${fmt(lblCost)}/pack = <span style="color:var(--accent);font-weight:700">${fmt(totalCost)}/pack</span>
-        </div>
-      </div>`;
-  });
-  calcSaleTotal();
-}
-
-export function calcSaleTotal() {
-  let rev=0,cost=0,packs=0;
-  document.querySelectorAll('#sale-pack-rows .pack-input').forEach(inp=>{
-    const qty=Number(inp.value||0);if(!qty) return;
-    rev  +=qty*Number(inp.dataset.sell||0);
-    cost +=qty*(Number(inp.dataset.bcost||0)+Number(inp.dataset.lcost||0));
-    packs+=qty;
-  });
-  document.getElementById('s-prev-rev').textContent   =fmt(rev);
-  document.getElementById('s-prev-cost').textContent  =fmt(cost);
-  document.getElementById('s-prev-profit').textContent=fmt(rev-cost);
-}
-
-function resetSaleCalc(){
-  document.getElementById('s-prev-rev').textContent='₹0';
-  document.getElementById('s-prev-cost').textContent='₹0';
-  document.getElementById('s-prev-profit').textContent='₹0';
-}
-
-export function togglePaidField(){
-  const v=document.getElementById('s-pay-status').value;
-  document.getElementById('s-paid-wrap').style.display=(v==='partial'||v==='pending')?'block':'none';
-}
-
-// ── SUBMIT SALE ───────────────────────────────────────────────
-export async function submitSale() {
-  const clientId=document.getElementById('s-client').value;
-  const batchId =document.getElementById('s-batch').value;
-  const saleDate=document.getElementById('s-date').value;
-  if(!clientId||!batchId||!saleDate){toast('Fill client, batch and date',true);return;}
-
-  const c=STATE.clients.find(x=>x.id===clientId);
-  const b=STATE.batches.find(x=>x.id===batchId);
-  const items={};
-  let totalRevenue=0,totalCost=0,totalPacks=0;
-
-  document.querySelectorAll('#sale-pack-rows .pack-input').forEach(inp=>{
-    const catId=inp.id.replace('sq_','');
-    const qty=Number(inp.value||0);if(!qty) return;
-    const sell =Number(inp.dataset.sell||0);
-    const bcost=Number(inp.dataset.bcost||0);
-    const lcost=Number(inp.dataset.lcost||0);
-    const totalCostPP=bcost+lcost;
-    const lineRev=qty*sell,lineCost=qty*totalCostPP;
-    items[catId]={categoryId:catId,categoryName:getCatName(catId),qty,sellingPrice:sell,batchCostPerPack:bcost,labelCostPerPack:lcost,totalCostPerPack:totalCostPP,lineRevenue:lineRev,lineCost,lineProfit:lineRev-lineCost};
-    totalRevenue+=lineRev;totalCost+=lineCost;totalPacks+=qty;
-  });
-  if(!totalPacks){toast('Enter at least one quantity',true);return;}
-
-  const grossProfit=totalRevenue-totalCost;
-  const payStatus=document.getElementById('s-pay-status').value;
-  const amountPaid=payStatus==='paid'?totalRevenue:Number(document.getElementById('s-paid')?.value||0);
-  const amountPending=totalRevenue-amountPaid;
-
-  const sale={clientId,clientName:c?.name||'',batchId,batchNo:b?.batchNo||'',saleDate,items,totalPacks,totalRevenue,totalCost,grossProfit,paymentStatus:payStatus,amountPaid,amountPending,createdAt:nowISO(),createdBy:STATE.user.name,modifiedAt:nowISO(),modifiedBy:STATE.user.name};
-  const btn=document.querySelector('#modal-sale .btn-primary');
-  btn.textContent='Saving…';btn.disabled=true;
-  const r=await DB.push('sales',sale);
-
-  // Update batch stock + label usage
-  const updates={};
-  Object.entries(items).forEach(([catId,it])=>{
-    const bItem=b?.items?.[catId];
-    if(bItem){
-      updates[`batches/${batchId}/items/${catId}/qtyRemaining`]=Math.max(0,(bItem.qtyRemaining||0)-it.qty);
-      updates[`batches/${batchId}/items/${catId}/qtySold`]=(bItem.qtySold||0)+it.qty;
+  const items = {}; let totalPacks=0,totalRev=0,totalCost=0;
+  const updates = {};
+  const existing = id ? STATE.sales.find(x=>x.id===id) : null;
+  for (const cid of Object.keys(groups)) {
+    const g = groups[cid];
+    const qty = Number(g.qty)||0; const price = Number(g.price)||0;
+    if (!qty) continue;
+    const batItem = bat.items[cid]; if (!batItem) return toast('Batch missing category','error');
+    const prevQty = existing?.items?.[cid]?.qty || 0;
+    const delta = qty - prevQty;
+    const availForThis = (batItem.qtyRemaining||0) + prevQty;
+    if (qty > availForThis) return toast('Qty exceeds remaining','error');
+    const cat = getCategory(cid);
+    const labelCost = labelCostPerPack(cid);
+    const totalCostPerPack = (batItem.totalCostPerPack||0) + labelCost;
+    items[cid] = {
+      categoryId: cid, categoryName: cat?`${cat.model} ${cat.size}`:'?',
+      qty, sellingPrice: price,
+      batchCostPerPack: batItem.totalCostPerPack||0,
+      labelCostPerPack: labelCost,
+      totalCostPerPack,
+      lineRevenue: qty*price,
+      lineCost: qty*totalCostPerPack,
+      lineProfit: qty*price - qty*totalCostPerPack,
+    };
+    totalPacks += qty; totalRev += items[cid].lineRevenue; totalCost += items[cid].lineCost;
+    // Adjust batch counts
+    const newSold = (batItem.qtySold||0) + delta;
+    const newRem = (batItem.qtyBought||0) - newSold - (batItem.qtyWasted||0);
+    updates['batches/'+batId+'/items/'+cid+'/qtySold'] = newSold;
+    updates['batches/'+batId+'/items/'+cid+'/qtyRemaining'] = newRem;
+    // Adjust client labels
+    if (cat) {
+      const lab = cli.labels?.[cid] || { totalLabels:0, sheetsAdded:0, labelsUsed:0, labelsWasted:0 };
+      const prevLabels = prevQty * cat.bottlesPerPack;
+      const newLabels = qty * cat.bottlesPerPack;
+      const labelDelta = newLabels - prevLabels;
+      const newUsed = (lab.labelsUsed||0) + labelDelta;
+      updates['clients/'+cliId+'/labels/'+cid+'/labelsUsed'] = Math.max(0, newUsed);
+      // ensure structure exists
+      if (!cli.labels?.[cid]) {
+        updates['clients/'+cliId+'/labels/'+cid+'/totalLabels'] = lab.totalLabels;
+        updates['clients/'+cliId+'/labels/'+cid+'/sheetsAdded'] = lab.sheetsAdded;
+        updates['clients/'+cliId+'/labels/'+cid+'/labelsWasted'] = lab.labelsWasted;
+      }
     }
-    const cat=STATE.settings.packCategories.find(x=>x.id===catId);
-    const labelsUsed=it.qty*(cat?.bottlesPerPack||0);
-    const existingUsed=Number(c?.labels?.[catId]?.labelsUsed||0);
-    updates[`clients/${clientId}/labels/${catId}/labelsUsed`]=existingUsed+labelsUsed;
-  });
+  }
+  if (!totalPacks) return toast('Add at least one item','error');
+  const grossProfit = totalRev - totalCost;
+  const amountPending = Math.max(0, totalRev - paidIn);
+  const paymentStatus = amountPending===0 ? 'paid' : (paidIn>0 ? 'partial' : 'pending');
+  const saleId = id || ('SALE_' + Date.now());
+  const rec = {
+    clientId:cliId, clientName:cli.name, batchId:batId, batchNo:bat.batchNo, saleDate,
+    totalPacks, totalRevenue:totalRev, totalCost, grossProfit,
+    paymentStatus, amountPaid: Math.min(paidIn,totalRev), amountPending,
+    items,
+    createdAt: existing?.createdAt || nowISO(), createdBy: existing?.createdBy || STATE.user.name,
+    modifiedAt: nowISO(), modifiedBy: STATE.user.name,
+  };
+  updates['sales/'+saleId] = id ? { ...existing, ...rec } : rec;
   await DB.multiUpdate(updates);
+  await logAudit(id?'UPDATE':'CREATE','sales',saleId,`${cli.name} ${fmt(totalRev)}`);
+  closeModal(); emit('data-changed'); toast('Sale recorded','success');
+};
 
-  btn.textContent='Save Sale';btn.disabled=false;
-  document.getElementById('modal-sale').classList.remove('show');
-  toast(`Sale saved! Revenue: ${fmt(totalRevenue)} · Profit: ${fmt(grossProfit)}`);
-  window.dispatchEvent(new CustomEvent('data-changed'));
-}
-
-// ── SALE DETAIL ───────────────────────────────────────────────
-export function openSaleDetail(saleId) {
-  window._editSaleId=saleId;
-  const s=STATE.sales.find(x=>x.id===saleId);if(!s) return;
-  const badge=s.paymentStatus==='paid'?'b-green':s.paymentStatus==='partial'?'b-amber':'b-red';
-  const bt=s.paymentStatus==='paid'?'Paid':s.paymentStatus==='partial'?'Partial':'Pending';
-  const itemsHtml=Object.values(s.items||{}).map(it=>`
-    <div class="info-row">
-      <span class="info-label">${it.categoryName} × ${it.qty}</span>
-      <div style="text-align:right">
-        <div style="font-weight:700">${fmt(it.lineRevenue)}</div>
-        <div style="font-size:11px;color:var(--green)">Profit: ${fmt(it.lineProfit)}</div>
+window.openSaleDetail = (id) => {
+  const s = STATE.sales.find(x=>x.id===id); if (!s) return;
+  openModal(`
+    <div class="modal">
+      <div class="modal-header"><div class="modal-title">Sale · ${escapeHtml(s.clientName)}</div><button class="modal-close" onclick="closeModal()">×</button></div>
+      <div class="modal-body">
+        <div class="kv"><span class="k">Date</span><span class="v">${escapeHtml(s.saleDate)}</span></div>
+        <div class="kv"><span class="k">Batch</span><span class="v">#${escapeHtml(s.batchNo)}</span></div>
+        <div class="kv"><span class="k">Packs</span><span class="v">${s.totalPacks}</span></div>
+        <div class="kv"><span class="k">Revenue</span><span class="v">${fmt(s.totalRevenue)}</span></div>
+        <div class="kv"><span class="k">Cost</span><span class="v">${fmt(s.totalCost)}</span></div>
+        <div class="kv"><span class="k">Profit</span><span class="v" style="color:var(--green)">${fmt(s.grossProfit)}</span></div>
+        <div class="kv"><span class="k">Paid</span><span class="v">${fmt(s.amountPaid)}</span></div>
+        <div class="kv"><span class="k">Pending</span><span class="v" style="color:${s.amountPending>0?'var(--red)':'var(--green)'}">${fmt(s.amountPending)}</span></div>
+        <div class="section-h"><h3>Items</h3></div>
+        ${Object.values(s.items||{}).map(it => `
+          <div class="batch-cat">
+            <div style="display:flex;justify-content:space-between"><b>${escapeHtml(it.categoryName)}</b><span>${it.qty} × ${fmt(it.sellingPrice)}</span></div>
+            <div class="row"><span>Profit</span><b style="color:var(--green)">${fmt(it.lineProfit)}</b></div>
+          </div>
+        `).join('')}
+        <div class="row-actions">
+          <button class="btn-secondary" onclick="closeModal();openSaleForm('${s.id}')">Edit</button>
+          <button class="btn-danger" onclick="deleteSale('${s.id}')">Delete</button>
+        </div>
       </div>
-    </div>`).join('');
-
-  document.getElementById('sale-detail-content').innerHTML=`
-    <div style="margin-bottom:14px">
-      <div style="font-size:17px;font-weight:800">${s.clientName}</div>
-      <div style="font-size:12px;color:var(--text2)">📅 ${s.saleDate} · Batch: ${s.batchNo} · ${s.totalPacks} packs</div>
     </div>
-    <div class="card-sm mb12">${itemsHtml}</div>
-    <div class="info-row"><span class="info-label">Revenue</span><span class="info-val">${fmt(s.totalRevenue)}</span></div>
-    <div class="info-row"><span class="info-label">Cost</span><span class="info-val">${fmt(s.totalCost)}</span></div>
-    <div class="info-row"><span class="info-label">Gross Profit</span><span class="info-val" style="color:var(--green)">${fmt(s.grossProfit)}</span></div>
-    <div class="info-row"><span class="info-label">Payment</span><span class="info-val"><span class="badge ${badge}">${bt}</span> ${fmt(s.amountPaid)} paid</span></div>
-    <div class="info-row"><span class="info-label">Pending</span><span class="info-val" style="color:var(--red)">${fmt(s.amountPending)}</span></div>
-    <div class="info-row" style="border:none"><span class="info-label">By</span><span class="info-val">${s.createdBy} · ${new Date(s.createdAt).toLocaleDateString('en-IN')}</span></div>`;
-  document.getElementById('modal-sale-detail').classList.add('show');
-}
-
-export async function editSalePayment(){
-  const s=STATE.sales.find(x=>x.id===window._editSaleId);if(!s) return;
-  const status=prompt(`Status? (paid/partial/pending)\nCurrent: ${s.paymentStatus}`);
-  if(!['paid','partial','pending'].includes(status)) return;
-  let paid=s.totalRevenue;
-  if(status==='partial'){const a=prompt('Amount paid (₹)?');if(!a) return;paid=Number(a);}
-  if(status==='pending') paid=0;
-  await DB.update('sales/'+window._editSaleId,{paymentStatus:status,amountPaid:paid,amountPending:s.totalRevenue-paid,modifiedAt:nowISO(),modifiedBy:STATE.user.name});
-  toast('Payment updated!');
-  document.getElementById('modal-sale-detail').classList.remove('show');
-  window.dispatchEvent(new CustomEvent('data-changed'));
-}
-
-export async function deleteSale(){
-  const s=STATE.sales.find(x=>x.id===window._editSaleId);if(!s) return;
-  const ok=await confirm2(`Delete this sale?`,`${s.clientName} — ${fmt(s.totalRevenue)}`);
-  if(!ok) return;
-  await DB.remove('sales/'+window._editSaleId);
-  document.getElementById('modal-sale-detail').classList.remove('show');
-  toast('Sale deleted');
-  window.dispatchEvent(new CustomEvent('data-changed'));
-}
-
-window.openSaleDetail=openSaleDetail;
-window.calcSaleTotal=calcSaleTotal;
+  `);
+};
+window.deleteSale = async (id) => {
+  const r = await confirmDialog({ title:'Delete sale?', message:'Stock and labels will be restored.', requireNote:true });
+  if (!r.ok) return;
+  const s = STATE.sales.find(x=>x.id===id); if (!s) return;
+  const updates = {};
+  Object.values(s.items||{}).forEach(it => {
+    const bat = STATE.batches.find(b=>b.id===s.batchId); if (!bat) return;
+    const bi = bat.items[it.categoryId]; if (!bi) return;
+    const newSold = Math.max(0, (bi.qtySold||0) - it.qty);
+    updates['batches/'+s.batchId+'/items/'+it.categoryId+'/qtySold'] = newSold;
+    updates['batches/'+s.batchId+'/items/'+it.categoryId+'/qtyRemaining'] = (bi.qtyBought||0) - newSold - (bi.qtyWasted||0);
+    const cli = STATE.clients.find(c=>c.id===s.clientId);
+    const cat = getCategory(it.categoryId);
+    if (cli && cat) {
+      const lab = cli.labels?.[it.categoryId] || {};
+      const newUsed = Math.max(0, (lab.labelsUsed||0) - it.qty * cat.bottlesPerPack);
+      updates['clients/'+s.clientId+'/labels/'+it.categoryId+'/labelsUsed'] = newUsed;
+    }
+  });
+  updates['sales/'+id+'/deleted'] = true;
+  updates['sales/'+id+'/deletedAt'] = nowISO();
+  updates['sales/'+id+'/deletedBy'] = STATE.user.name;
+  updates['sales/'+id+'/deletedNote'] = r.note;
+  await DB.multiUpdate(updates);
+  await logAudit('DELETE','sales',id, r.note);
+  closeModal(); emit('data-changed'); toast('Deleted','success');
+};

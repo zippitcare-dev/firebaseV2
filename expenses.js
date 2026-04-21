@@ -1,96 +1,119 @@
-// expenses.js
-import { DB, objToArr, fmt, today, nowISO } from './firebase.js';
-import { STATE } from './state.js';
-import { toast, confirm2 } from './ui.js';
+import { DB, objToArr, nowISO, today, fmt } from './firebase.js';
+import { STATE, emit } from './state.js';
+import { toast, openModal, closeModal, confirmDialog, setPageTitle, empty, escapeHtml } from './ui.js';
+import { logAudit } from './audit.js';
+
+let expPeriod = 'month'; // month | year | all
 
 export async function loadExpenses() {
   const data = await DB.get('expenses');
-  STATE.expenses = objToArr(data);
+  STATE.expenses = objToArr(data).filter(e=>!e.deleted);
+  return STATE.expenses;
 }
 
-export function renderExpenses() {
-  const period = document.querySelector('#exp-period-chips .chip-f.on')?.dataset.p||'month';
+function filterByPeriod(items) {
   const now = new Date();
-  const curYear  = now.getFullYear();
-  const curMonth = now.getMonth()+1;
-  const prefix   = period==='month'?`${curYear}-${String(curMonth).padStart(2,'0')}`:period==='year'?`${curYear}`:'';
+  return items.filter(e => {
+    if (expPeriod==='all') return true;
+    const d = new Date(e.date); if (isNaN(d)) return false;
+    if (expPeriod==='month') return d.getMonth()===now.getMonth() && d.getFullYear()===now.getFullYear();
+    if (expPeriod==='year') return d.getFullYear()===now.getFullYear();
+    return true;
+  });
+}
 
-  const filtered = prefix?STATE.expenses.filter(e=>e.date?.startsWith(prefix)):STATE.expenses;
-  const sorted   = [...filtered].sort((a,b)=>b.date>a.date?1:-1);
-  const total    = sorted.reduce((s,e)=>s+Number(e.amount||0),0);
-
-  document.getElementById('exp-period-total').textContent=fmt(total);
-  document.getElementById('exp-period-label').textContent=period==='month'?'This Month':period==='year'?'This Year':'All Time';
-  document.getElementById('exp-count').textContent=sorted.length+' Expenses';
-
-  // Donut chart
-  const catTotals={};
-  sorted.forEach(e=>{catTotals[e.category]=(catTotals[e.category]||0)+Number(e.amount||0);});
-  const cats=Object.keys(catTotals);
-  const COLORS=['#6c63ff','#00c896','#ff4d6d','#ffaa00','#4da6ff','#ff7043','#26c6da','#ab47bc'];
-  const prevChart=window._expChart;
-  if(prevChart){prevChart.destroy();window._expChart=null;}
-  const ctx=document.getElementById('chart-exp')?.getContext('2d');
-  if(ctx&&cats.length){
-    window._expChart=new Chart(ctx,{type:'doughnut',data:{labels:cats,datasets:[{data:cats.map(c=>catTotals[c]),backgroundColor:COLORS.slice(0,cats.length),borderWidth:0}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom',labels:{color:'#8888aa',font:{size:10},boxWidth:10}}}}});
+let chartInst = null;
+export function renderExpenses() {
+  setPageTitle('Expenses');
+  const c = document.getElementById('content');
+  const list = filterByPeriod(STATE.expenses).sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+  const total = list.reduce((s,x)=>s+Number(x.amount||0),0);
+  const byCat = {};
+  list.forEach(e => { byCat[e.category||'Other'] = (byCat[e.category||'Other']||0) + Number(e.amount||0); });
+  c.innerHTML = `
+    <div class="chips">
+      <button class="chip ${expPeriod==='month'?'active':''}" onclick="setExpPeriod('month')">This Month</button>
+      <button class="chip ${expPeriod==='year'?'active':''}" onclick="setExpPeriod('year')">This Year</button>
+      <button class="chip ${expPeriod==='all'?'active':''}" onclick="setExpPeriod('all')">All Time</button>
+    </div>
+    <div class="stat-grid">
+      <div class="stat"><div class="l">Total</div><div class="v red">${fmt(total)}</div></div>
+      <div class="stat"><div class="l">Entries</div><div class="v">${list.length}</div></div>
+    </div>
+    <div class="card"><canvas id="expChart" height="180"></canvas></div>
+    <div class="section-h"><h3>Recent</h3></div>
+    ${list.length ? list.map(e => `
+      <div class="card">
+        <div class="card-row">
+          <div><div class="t">${escapeHtml(e.category||'Other')}</div><div class="s">${escapeHtml(e.date)} · ${escapeHtml(e.reason||'—')}</div></div>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span class="pill red">${fmt(e.amount)}</span>
+            <button class="pill" onclick="editExpense('${e.id}')">✎</button>
+            <button class="pill red" onclick="deleteExpense('${e.id}')">×</button>
+          </div>
+        </div>
+      </div>
+    `).join('') : empty('🧾','No expenses in this period')}
+  `;
+  if (chartInst) try { chartInst.destroy(); } catch(_){}
+  const ctx = document.getElementById('expChart');
+  if (ctx && Object.keys(byCat).length) {
+    chartInst = new Chart(ctx, {
+      type:'doughnut',
+      data:{
+        labels:Object.keys(byCat),
+        datasets:[{ data:Object.values(byCat),
+          backgroundColor:['#6c63ff','#00c896','#ff4d6d','#ffaa00','#4da6ff','#ff7ac6','#7ee787','#f78166'],
+          borderWidth:0 }]
+      },
+      options:{ plugins:{ legend:{ position:'bottom', labels:{ color:'#8888aa', boxWidth:10 } } } }
+    });
   }
-
-  const el=document.getElementById('exp-list');
-  const icons={Vehicle:'🛵',Salary:'💼',Utilities:'💡',Packaging:'📦',Maintenance:'🔧',Other:'📌'};
-  if(!sorted.length){el.innerHTML='<div class="empty"><div class="empty-icon">💸</div><div class="empty-text">No expenses</div><div class="empty-sub">Tap + to add</div></div>';return;}
-  el.innerHTML='<div class="card">';
-  sorted.forEach(e=>{
-    el.innerHTML+=`<div class="li" onclick="window.openEditExp('${e.id}')" style="cursor:pointer">
-      <div class="li-av" style="background:var(--amber);font-size:20px">${icons[e.category]||'💸'}</div>
-      <div class="li-info"><div class="li-name">${e.reason||e.category}</div><div class="li-sub">${e.category} · ${e.date} · By ${e.createdBy||'—'}</div></div>
-      <div class="li-right"><div class="li-amt" style="color:var(--red)">${fmt(e.amount)}</div></div>
-    </div>`;
-  });
-  el.innerHTML+='</div>';
-
-  document.querySelectorAll('#exp-period-chips .chip-f').forEach(ch=>{
-    ch.onclick=()=>{document.querySelectorAll('#exp-period-chips .chip-f').forEach(x=>x.classList.remove('on'));ch.classList.add('on');renderExpenses();};
-  });
 }
+window.setExpPeriod = (k) => { expPeriod = k; renderExpenses(); };
 
-export function openExpModal(editId=null) {
-  window._editExpId=editId;
-  const e=editId?STATE.expenses.find(x=>x.id===editId):null;
-  document.getElementById('exp-modal-title').textContent=editId?'Edit Expense':'New Expense';
-  document.getElementById('e-date').value=e?.date||today();
-  document.getElementById('e-amount').value=e?.amount||'';
-  document.getElementById('e-reason').value=e?.reason||'';
-  const sel=document.getElementById('e-cat');
-  sel.innerHTML=STATE.settings.expenseCategories.map(c=>`<option${e?.category===c?' selected':''}>${c}</option>`).join('');
-  document.getElementById('modal-expense').classList.add('show');
+export function openExpenseForm(id=null) {
+  const e = id ? STATE.expenses.find(x=>x.id===id) : null;
+  openModal(`
+    <div class="modal">
+      <div class="modal-header"><div class="modal-title">${id?'Edit Expense':'New Expense'}</div><button class="modal-close" onclick="closeModal()">×</button></div>
+      <div class="modal-body">
+        <label class="lbl">Date</label><input id="eDate" type="date" value="${e?.date||today()}" />
+        <label class="lbl">Amount (₹)</label><input id="eAmt" type="number" inputmode="numeric" value="${e?.amount||''}" />
+        <label class="lbl">Category</label>
+        <select id="eCat">${STATE.settings.expenseCategories.map(c=>`<option value="${escapeHtml(c)}" ${e?.category===c?'selected':''}>${escapeHtml(c)}</option>`).join('')}</select>
+        <label class="lbl">Reason</label><textarea id="eReason" rows="2">${escapeHtml(e?.reason||'')}</textarea>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeModal()">Cancel</button>
+        <button class="btn-primary" onclick="submitExpense('${id||''}')">${id?'Save':'Add'}</button>
+      </div>
+    </div>
+  `);
 }
-
-export async function submitExpense() {
-  const date  =document.getElementById('e-date').value;
-  const amount=Number(document.getElementById('e-amount').value||0);
-  const reason=document.getElementById('e-reason').value.trim();
-  const cat   =document.getElementById('e-cat').value;
-  if(!date||!amount||!reason){toast('Fill all fields',true);return;}
-  const data={date,amount,category:cat,reason,createdAt:nowISO(),createdBy:STATE.user.name,modifiedAt:nowISO(),modifiedBy:STATE.user.name};
-  const btn=document.querySelector('#modal-expense .btn-primary');
-  btn.textContent='Saving…';btn.disabled=true;
-  if(window._editExpId){await DB.update('expenses/'+window._editExpId,data);}
-  else{await DB.push('expenses',data);}
-  btn.textContent='Save Expense';btn.disabled=false;
-  toast(window._editExpId?'Expense updated!':'Expense saved!');
-  document.getElementById('modal-expense').classList.remove('show');
-  await loadExpenses();
-  renderExpenses();
-}
-
-export async function deleteExpense() {
-  const ok=await confirm2('Delete this expense?','This cannot be undone.');
-  if(!ok) return;
-  await DB.remove('expenses/'+window._editExpId);
-  document.getElementById('modal-expense').classList.remove('show');
-  toast('Expense deleted');
-  await loadExpenses();
-  renderExpenses();
-}
-
-window.openEditExp=(id)=>{openExpModal(id);};
+window.submitExpense = async (id) => {
+  const date = document.getElementById('eDate').value;
+  const amount = Number(document.getElementById('eAmt').value)||0;
+  const category = document.getElementById('eCat').value;
+  const reason = document.getElementById('eReason').value.trim();
+  if (!date || !amount) return toast('Date & amount required','error');
+  const existing = id ? STATE.expenses.find(x=>x.id===id) : null;
+  const rec = {
+    date, amount, category, reason,
+    createdAt: existing?.createdAt || nowISO(),
+    createdBy: existing?.createdBy || STATE.user.name,
+    modifiedAt: nowISO(), modifiedBy: STATE.user.name,
+  };
+  if (id) await DB.set('expenses/'+id, { ...existing, ...rec });
+  else await DB.push('expenses', rec);
+  await logAudit(id?'UPDATE':'CREATE','expenses', id||'new', `${fmt(amount)} ${category}`);
+  closeModal(); emit('data-changed'); toast('Saved','success');
+};
+window.editExpense = (id) => openExpenseForm(id);
+window.deleteExpense = async (id) => {
+  const r = await confirmDialog({ title:'Delete expense?', message:'' });
+  if (!r.ok) return;
+  await DB.update('expenses/'+id, { deleted:true, deletedAt:nowISO(), deletedBy:STATE.user.name });
+  await logAudit('DELETE','expenses',id);
+  emit('data-changed'); toast('Deleted','success');
+};

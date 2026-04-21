@@ -1,152 +1,128 @@
-// dashboard.js
-import { fmt, ym, getWeekDates, colorFor, initials } from './firebase.js';
+import { fmt } from './firebase.js';
 import { STATE } from './state.js';
-import { getPacksReady, getTotalLabels } from './clients.js';
+import { setPageTitle, escapeHtml } from './ui.js';
+import { lowLabelClients, packsReady } from './labels.js';
+import { getCategory } from './settings.js';
 
-let dashChart = null;
+let dMonth = new Date().getMonth();
+let dYear = new Date().getFullYear();
+let dRange = 'week'; // day|week|month|year
+let chartInst = null;
 
-export function initMonthPicker() {
-  const months=['January','February','March','April','May','June','July','August','September','October','November','December'];
-  const mSel=document.getElementById('dash-month');
-  const ySel=document.getElementById('dash-year');
-  if(!mSel||!ySel) return;
-  const now=new Date();
-  mSel.innerHTML='<option value="all">All Months</option>';
-  months.forEach((m,i)=>{const o=document.createElement('option');o.value=i+1;o.textContent=m;if(i+1===now.getMonth()+1)o.selected=true;mSel.appendChild(o);});
-  ySel.innerHTML='<option value="all">All Years</option>';
-  for(let y=now.getFullYear();y>=now.getFullYear()-4;y--){const o=document.createElement('option');o.value=y;o.textContent=y;if(y===now.getFullYear())o.selected=true;ySel.appendChild(o);}
+const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
+function inMY(dStr) {
+  if (dMonth==='ALL' && dYear==='ALL') return true;
+  const d = new Date(dStr); if (isNaN(d)) return false;
+  if (dMonth!=='ALL' && d.getMonth() !== dMonth) return false;
+  if (dYear!=='ALL' && d.getFullYear() !== dYear) return false;
+  return true;
 }
 
 export function renderDashboard() {
-  const mVal=document.getElementById('dash-month')?.value;
-  const yVal=document.getElementById('dash-year')?.value;
-  const now=new Date();
+  setPageTitle('Dashboard');
+  const c = document.getElementById('content');
+  const isStaff = STATE.user?.role === 'staff';
+  const sales = STATE.sales.filter(s => inMY(s.saleDate));
+  const expenses = STATE.expenses.filter(e => inMY(e.date));
+  const totalRev = sales.reduce((s,x)=>s+Number(x.totalRevenue||0),0);
+  const grossProfit = sales.reduce((s,x)=>s+Number(x.grossProfit||0),0);
+  const totalPending = sales.reduce((s,x)=>s+Number(x.amountPending||0),0);
+  const totalExp = expenses.reduce((s,x)=>s+Number(x.amount||0),0);
+  const netProfit = grossProfit - totalExp;
+  const lows = lowLabelClients();
 
-  // Filter sales
-  let filtSales=[...STATE.sales];
-  let filtExp  =[...STATE.expenses];
-  let prefix='';
+  const years = Array.from(new Set([...STATE.sales, ...STATE.expenses].map(x=>{ const d = new Date(x.saleDate||x.date); return isNaN(d)?null:d.getFullYear(); }).filter(Boolean)));
+  if (!years.includes(new Date().getFullYear())) years.push(new Date().getFullYear());
+  years.sort((a,b)=>b-a);
 
-  if(yVal&&yVal!=='all'){
-    filtSales=filtSales.filter(s=>s.saleDate?.startsWith(yVal));
-    filtExp  =filtExp.filter(e=>e.date?.startsWith(yVal));
-    if(mVal&&mVal!=='all'){
-      prefix=ym(yVal,mVal);
-      filtSales=filtSales.filter(s=>s.saleDate?.startsWith(prefix));
-      filtExp  =filtExp.filter(e=>e.date?.startsWith(prefix));
-    }
+  // Top clients by revenue in period
+  const byClient = {};
+  sales.forEach(s => { byClient[s.clientName] = (byClient[s.clientName]||0) + Number(s.totalRevenue||0); });
+  const topClients = Object.entries(byClient).sort((a,b)=>b[1]-a[1]).slice(0,5);
+
+  c.innerHTML = `
+    <div style="display:flex;gap:8px;margin-bottom:12px">
+      <select id="dMonth" onchange="setDMonth(this.value)">
+        <option value="ALL" ${dMonth==='ALL'?'selected':''}>All months</option>
+        ${MONTHS.map((m,i) => `<option value="${i}" ${dMonth===i?'selected':''}>${m}</option>`).join('')}
+      </select>
+      <select id="dYear" onchange="setDYear(this.value)">
+        <option value="ALL" ${dYear==='ALL'?'selected':''}>All years</option>
+        ${years.map(y => `<option value="${y}" ${dYear===y?'selected':''}>${y}</option>`).join('')}
+      </select>
+    </div>
+    ${lows.length ? `<div class="banner">⚠️ Low labels alert — ${lows.length} client/category combination(s) at or below ${STATE.settings.lowLabelAlertPacks||5} packs ready</div>` : ''}
+    <div class="stat-grid">
+      <div class="stat"><div class="l">Revenue</div><div class="v">${fmt(totalRev)}</div></div>
+      ${!isStaff?`<div class="stat"><div class="l">Gross Profit</div><div class="v green">${fmt(grossProfit)}</div></div>`:''}
+      ${!isStaff?`<div class="stat"><div class="l">Net Profit</div><div class="v ${netProfit>=0?'green':'red'}">${fmt(netProfit)}</div></div>`:''}
+      <div class="stat"><div class="l">Pending</div><div class="v red">${fmt(totalPending)}</div></div>
+      ${!isStaff?`<div class="stat"><div class="l">Expenses</div><div class="v amber">${fmt(totalExp)}</div></div>`:''}
+      <div class="stat"><div class="l">Sales</div><div class="v blue">${sales.length}</div></div>
+    </div>
+
+    <div class="section-h"><h3>Trend</h3></div>
+    <div class="chips">
+      ${[['day','Day'],['week','Week'],['month','Month'],['year','Year']].map(([k,t]) => `<button class="chip ${dRange===k?'active':''}" onclick="setDRange('${k}')">${t}</button>`).join('')}
+    </div>
+    <div class="card"><canvas id="dChart" height="200"></canvas></div>
+
+    <div class="section-h"><h3>Top clients</h3></div>
+    ${topClients.length ? topClients.map(([n,v])=>`
+      <div class="cat-line"><div class="name">${escapeHtml(n)}</div><div style="font-weight:800">${fmt(v)}</div></div>
+    `).join('') : '<div class="empty"><div class="ico">👥</div><div class="msg">No sales in this period</div></div>'}
+  `;
+
+  drawTrend();
+}
+window.setDMonth = (v) => { dMonth = v==='ALL'?'ALL':Number(v); renderDashboard(); };
+window.setDYear = (v) => { dYear = v==='ALL'?'ALL':Number(v); renderDashboard(); };
+window.setDRange = (k) => { dRange = k; renderDashboard(); };
+
+function drawTrend() {
+  if (chartInst) try { chartInst.destroy(); } catch(_){}
+  const ctx = document.getElementById('dChart'); if (!ctx) return;
+  const buckets = []; const fmtKey = (d) => d.toISOString().slice(0,10);
+  const now = new Date(); now.setHours(0,0,0,0);
+  let labels = [], pickKey;
+  if (dRange==='day') {
+    for (let i=6;i>=0;i--) { const d=new Date(now); d.setDate(now.getDate()-i); buckets.push(d); labels.push(d.toLocaleDateString('en-IN',{day:'2-digit',month:'short'})); }
+    pickKey = (d) => fmtKey(d);
+  } else if (dRange==='week') {
+    const day = now.getDay(); const monday = new Date(now); monday.setDate(now.getDate()-((day+6)%7));
+    for (let i=0;i<7;i++){ const d=new Date(monday); d.setDate(monday.getDate()+i); buckets.push(d); labels.push(['M','T','W','T','F','S','S'][i]); }
+    pickKey = (d) => fmtKey(d);
+  } else if (dRange==='month') {
+    for (let i=5;i>=0;i--){ const d=new Date(now.getFullYear(), now.getMonth()-i, 1); buckets.push(d); labels.push(MONTHS[d.getMonth()]); }
+    pickKey = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+  } else {
+    for (let i=4;i>=0;i--){ const d=new Date(now.getFullYear()-i, 0, 1); buckets.push(d); labels.push(String(d.getFullYear())); }
+    pickKey = (d) => String(d.getFullYear());
   }
-
-  const revenue   =filtSales.reduce((s,r)=>s+Number(r.totalRevenue||0),0);
-  const grossProfit=filtSales.reduce((s,r)=>s+Number(r.grossProfit||0),0);
-  const expenses  =filtExp.reduce((s,e)=>s+Number(e.amount||0),0);
-  const netProfit =grossProfit-expenses;
-  const pending   =STATE.sales.filter(s=>s.paymentStatus!=='paid').reduce((s,r)=>s+Number(r.amountPending||0),0);
-
-  document.getElementById('d-rev').textContent    =fmt(revenue);
-  document.getElementById('d-gp').textContent     =fmt(grossProfit);
-  document.getElementById('d-np').textContent     =fmt(netProfit);
-  document.getElementById('d-pend').textContent   =fmt(pending);
-  document.getElementById('d-exp').textContent    =fmt(expenses);
-  document.getElementById('d-sales').textContent  =filtSales.length;
-
-  renderTrend(filtSales, mVal, yVal, now);
-  renderLabelAlerts();
-  renderTopClients(filtSales);
-}
-
-function renderTrend(filtSales, mVal, yVal, now) {
-  const trendView=document.querySelector('#trend-chips .chip-f.on')?.dataset.t||'week';
-  let labels=[],revVals=[],profVals=[];
-
-  if(trendView==='day'){
-    // 24 hours of today
-    const todayStr=now.toISOString().split('T')[0];
-    const todaySales=filtSales.filter(s=>s.saleDate===todayStr);
-    for(let h=0;h<24;h++){labels.push(h+':00');revVals.push(0);profVals.push(0);}
-    // (sales don't have hour, so show total as bar at entry hour)
-    todaySales.forEach(s=>{const h=new Date(s.createdAt||now).getHours();revVals[h]+=Number(s.totalRevenue||0);profVals[h]+=Number(s.grossProfit||0);});
-  } else if(trendView==='week'){
-    const dates=getWeekDates();
-    const dayNames=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
-    dates.forEach((d,i)=>{
-      labels.push(dayNames[i]);
-      const ds=filtSales.filter(s=>s.saleDate===d);
-      revVals.push(ds.reduce((s,r)=>s+Number(r.totalRevenue||0),0));
-      profVals.push(ds.reduce((s,r)=>s+Number(r.grossProfit||0),0));
-    });
-  } else if(trendView==='month'){
-    const y=yVal&&yVal!=='all'?Number(yVal):now.getFullYear();
-    const m=mVal&&mVal!=='all'?Number(mVal):now.getMonth()+1;
-    const days=new Date(y,m,0).getDate();
-    for(let d=1;d<=days;d++){
-      labels.push(d);
-      const ds=`${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
-      const s=filtSales.filter(x=>x.saleDate===ds);
-      revVals.push(s.reduce((a,r)=>a+Number(r.totalRevenue||0),0));
-      profVals.push(s.reduce((a,r)=>a+Number(r.grossProfit||0),0));
+  const keyFor = (date) => {
+    const d = new Date(date); if (isNaN(d)) return null;
+    if (dRange==='day' || dRange==='week') return fmtKey(d);
+    if (dRange==='month') return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+    return String(d.getFullYear());
+  };
+  const bucketKeys = buckets.map(pickKey);
+  const revData = bucketKeys.map(()=>0);
+  const profData = bucketKeys.map(()=>0);
+  STATE.sales.forEach(s => {
+    const k = keyFor(s.saleDate); const i = bucketKeys.indexOf(k);
+    if (i>=0) { revData[i]+=Number(s.totalRevenue||0); profData[i]+=Number(s.grossProfit||0); }
+  });
+  const isStaff = STATE.user?.role==='staff';
+  const datasets = [{ label:'Revenue', data:revData, borderColor:'#6c63ff', backgroundColor:'rgba(108,99,255,.15)', tension:.35, fill:true }];
+  if (!isStaff) datasets.push({ label:'Profit', data:profData, borderColor:'#00c896', backgroundColor:'rgba(0,200,150,.12)', tension:.35, fill:true });
+  chartInst = new Chart(ctx, {
+    type:'line',
+    data:{ labels, datasets },
+    options:{
+      plugins:{ legend:{ position:'bottom', labels:{ color:'#8888aa' } } },
+      scales:{ x:{ ticks:{ color:'#8888aa' }, grid:{ display:false } }, y:{ ticks:{ color:'#8888aa' }, grid:{ color:'rgba(255,255,255,.05)' } } },
+      maintainAspectRatio:false,
     }
-  } else if(trendView==='year'){
-    const y=yVal&&yVal!=='all'?Number(yVal):now.getFullYear();
-    const months=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-    months.forEach((mn,i)=>{
-      labels.push(mn);
-      const pfx=`${y}-${String(i+1).padStart(2,'0')}`;
-      const s=filtSales.filter(x=>x.saleDate?.startsWith(pfx));
-      revVals.push(s.reduce((a,r)=>a+Number(r.totalRevenue||0),0));
-      profVals.push(s.reduce((a,r)=>a+Number(r.grossProfit||0),0));
-    });
-  }
-
-  if(dashChart){dashChart.destroy();dashChart=null;}
-  const ctx=document.getElementById('chart-dash')?.getContext('2d');
-  if(!ctx) return;
-  dashChart=new Chart(ctx,{
-    type:'bar',
-    data:{labels,datasets:[
-      {label:'Revenue',data:revVals,backgroundColor:'rgba(108,99,255,.7)',borderRadius:4},
-      {label:'Profit', data:profVals,backgroundColor:'rgba(0,200,150,.7)',borderRadius:4}
-    ]},
-    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom',labels:{color:'#8888aa',font:{size:10},boxWidth:10}}},scales:{x:{ticks:{color:'#8888aa',font:{size:9}},grid:{display:false}},y:{ticks:{color:'#8888aa',font:{size:9},callback:v=>v>=1000?(v/1000).toFixed(0)+'K':v},grid:{color:'rgba(255,255,255,.04)'}}}}
-  });
-
-  document.querySelectorAll('#trend-chips .chip-f').forEach(ch=>{
-    ch.onclick=()=>{document.querySelectorAll('#trend-chips .chip-f').forEach(x=>x.classList.remove('on'));ch.classList.add('on');renderDashboard();};
-  });
-}
-
-function renderLabelAlerts() {
-  const threshold=STATE.settings.lowLabelAlertPacks||5;
-  const low=[];
-  STATE.clients.forEach(c=>{
-    Object.keys(c.categories||{}).forEach(catId=>{
-      const ready=getPacksReady(c,catId);
-      if(ready<=threshold) low.push({client:c.name,cat:catId,ready});
-    });
-  });
-  const el=document.getElementById('dash-label-alerts');
-  if(!low.length){el.innerHTML='';return;}
-  el.innerHTML=`
-    <div style="background:var(--red-d);border:1px solid rgba(255,77,109,.2);border-radius:12px;padding:12px 14px;margin-bottom:12px">
-      <div style="font-size:13px;font-weight:700;color:var(--red);margin-bottom:6px">⚠️ Low Labels Alert (≤${threshold} packs ready)</div>
-      ${low.map(l=>`<div style="font-size:12px;color:var(--text2);padding:2px 0">${l.client} — ${l.cat}: <strong style="color:var(--red)">${l.ready} packs</strong></div>`).join('')}
-    </div>`;
-}
-
-function renderTopClients(filtSales) {
-  const cRevs={};
-  filtSales.forEach(s=>{cRevs[s.clientId]=(cRevs[s.clientId]||0)+Number(s.totalRevenue||0);});
-  const top=Object.entries(cRevs).sort((a,b)=>b[1]-a[1]).slice(0,5);
-  const el=document.getElementById('dash-clients');
-  if(!top.length){el.innerHTML='<div class="empty" style="padding:20px"><div class="empty-text">No sales in this period</div></div>';return;}
-  el.innerHTML='';
-  top.forEach(([cid,rev])=>{
-    const cl=STATE.clients.find(c=>c.id===cid);
-    const name=cl?.name||cid;
-    el.innerHTML+=`<div class="li">
-      <div class="li-av" style="background:${colorFor(cid)}">${initials(name)}</div>
-      <div class="li-info"><div class="li-name">${name}</div></div>
-      <div class="li-right"><div class="li-amt">${fmt(rev)}</div></div>
-    </div>`;
   });
 }
