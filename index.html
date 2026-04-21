@@ -1116,7 +1116,7 @@ input[type=date]::-webkit-calendar-picker-indicator { filter: invert(0.6); curso
         <div class="info-row" style="border:none"><span class="info-label">Orders pending</span><span class="info-val" id="pay-order-count2">0</span></div>
       </div>
       <div class="form-row">
-        <div class="form-group"><label class="form-label">Amount Received (&#8377;)</label><input class="form-input" type="number" inputmode="numeric" id="pay-amt" placeholder="0" oninput="previewPayment()"/></div>
+        <div class="form-group"><label class="form-label">Amount Received (&#8377;)</label><input class="form-input" type="number" inputmode="numeric" id="pay-amt" placeholder="0" min="1" oninput="previewPayment()"/></div>
         <div class="form-group"><label class="form-label">Payment Date</label><input class="form-input" type="date" id="pay-date"/></div>
       </div>
       <div id="pay-preview-wrap" style="display:none">
@@ -1302,11 +1302,17 @@ let toastTimer = null;
 
 function toast(msg, isErr=false) {
   if (!msg) return;
+  // Never show toast on login screen
+  if (!STATE.user) return;
   const t = document.getElementById('toast');
+  if(!t) return;
   document.getElementById('toast-msg').textContent = msg;
   t.className = 'toast show' + (isErr?' toast-err':'');
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(()=>{ t.classList.remove('show'); }, 3000);
+  toastTimer = setTimeout(()=>{
+    const el = document.getElementById('toast');
+    if(el) el.classList.remove('show');
+  }, 3000);
 }
 
 function confirm2(title, msg) {
@@ -1714,6 +1720,14 @@ function hasSales(batchId) {
 
 // ── RENDER ───────────────────────────────────────────────────
 function renderInventory() {
+  // Wire chip listeners
+  document.querySelectorAll('#inv-filter-chips .chip-f').forEach(ch=>{
+    ch.onclick=()=>{
+      document.querySelectorAll('#inv-filter-chips .chip-f').forEach(x=>x.classList.remove('on'));
+      ch.classList.add('on');
+      renderInventory();
+    };
+  });
   const filter = document.querySelector('#inv-filter-chips .chip-f.on')?.dataset.f||'active';
 
   let list = STATE.batches.filter(b=>{
@@ -2035,7 +2049,20 @@ function renderClients() {
   });
 
   if(sort==='alpha')  list.sort((a,b)=>a.name.localeCompare(b.name));
-  // default: recent (already ordered by createdAt desc from DB push order)
+  else list.sort((a,b)=>{ // recent: newest first
+    const ta = a.createdAt||'';
+    const tb = b.createdAt||'';
+    return tb > ta ? 1 : -1;
+  });
+
+  // Wire chip listeners
+  document.querySelectorAll('#cli-chips .chip-f').forEach(ch=>{
+    ch.onclick=()=>{
+      document.querySelectorAll('#cli-chips .chip-f').forEach(x=>x.classList.remove('on'));
+      ch.classList.add('on');
+      renderClients();
+    };
+  });
 
   document.getElementById('cli-count').textContent=list.length+' Clients';
   const el=document.getElementById('cli-list');
@@ -2045,30 +2072,25 @@ function renderClients() {
     return;
   }
 
-  if(filter==='pending') {
-    // Pending view — show client with total pending
-    el.innerHTML='<div class="card">';
-    list.forEach(c=>{
-      const pending=STATE.sales.filter(s=>s.clientId===c.id&&s.paymentStatus!=='paid').reduce((s,r)=>s+Number(r.amountPending||0),0);
-      el.innerHTML+=`<div class="li" onclick="window.openClientDetail('${c.id}')" style="cursor:pointer">
-        <div class="li-av" style="background:${colorFor(c.id)}">${initials(c.name)}</div>
-        <div class="li-info"><div class="li-name">${c.name}</div><div class="li-sub">📍${c.location||'—'}</div></div>
-        <div class="li-right"><div class="li-amt" style="color:var(--red)">${fmt(pending)}</div><div style="font-size:10px;color:var(--text2)">pending</div></div>
-      </div>`;
-    });
-    el.innerHTML+='</div>';
-  } else {
-    el.innerHTML='<div class="card">';
-    list.forEach(c=>{
-      const orderCount=STATE.sales.filter(s=>s.clientId===c.id).length;
-      el.innerHTML+=`<div class="li" onclick="window.openClientDetail('${c.id}')" style="cursor:pointer">
-        <div class="li-av" style="background:${colorFor(c.id)}">${initials(c.name)}</div>
-        <div class="li-info"><div class="li-name">${c.name}</div><div class="li-sub">📍${c.location||'—'} · 📞${c.phone||'—'} · ${orderCount} orders</div></div>
-        <div class="li-right"><span class="badge b-purple">${Object.keys(c.categories||{}).length} packs</span></div>
-      </div>`;
-    });
-    el.innerHTML+='</div>';
-  }
+  el.innerHTML='<div class="card">';
+  list.forEach(c=>{
+    const orderCount = STATE.sales.filter(s=>s.clientId===c.id).length;
+    const totalPending = STATE.sales
+      .filter(s=>s.clientId===c.id && s.paymentStatus!=='paid')
+      .reduce((s,r)=>s+Number(r.amountPending||0),0);
+    const payBadge = totalPending>0
+      ? `<div class="li-amt" style="color:var(--red);font-size:13px">${fmt(totalPending)} due</div>`
+      : `<span class="badge b-green">Clear</span>`;
+    el.innerHTML+=`<div class="li" onclick="window.openClientDetail('${c.id}')" style="cursor:pointer">
+      <div class="li-av" style="background:${colorFor(c.id)}">${initials(c.name)}</div>
+      <div class="li-info">
+        <div class="li-name">${c.name}</div>
+        <div class="li-sub">📍${c.location||'—'} · ${orderCount} orders</div>
+      </div>
+      <div class="li-right">${payBadge}</div>
+    </div>`;
+  });
+  el.innerHTML+='</div>';
 }
 
 // ── ADD/EDIT CLIENT ───────────────────────────────────────────
@@ -2204,77 +2226,97 @@ window.openClientDetail=openClientDetail;
 // labels.js
 
 function renderLabels() {
+  // Wire chip listeners
+  document.querySelectorAll('#lbl-chips .chip-f').forEach(ch=>{
+    ch.onclick=()=>{
+      document.querySelectorAll('#lbl-chips .chip-f').forEach(x=>x.classList.remove('on'));
+      ch.classList.add('on');
+      renderLabels();
+    };
+  });
+
   const sort = document.querySelector('#lbl-chips .chip-f.on')?.dataset.s||'alpha';
-
   let list = STATE.clients.filter(c=>c.active!==false && Object.keys(c.categories||{}).length>0);
+  if(sort==='alpha') list.sort((a,b)=>a.name.localeCompare(b.name));
+  if(sort==='low')   list.sort((a,b)=>getMinPacksReady(a)-getMinPacksReady(b));
+  if(sort==='high')  list.sort((a,b)=>getMinPacksReady(b)-getMinPacksReady(a));
 
-  // Sort
-  if(sort==='alpha')   list.sort((a,b)=>a.name.localeCompare(b.name));
-  if(sort==='low')     list.sort((a,b)=>getMinPacksReady(a)-getMinPacksReady(b));
-  if(sort==='high')    list.sort((a,b)=>getMinPacksReady(b)-getMinPacksReady(a));
-
-  const el=document.getElementById('lbl-list');
-  const threshold=STATE.settings.lowLabelAlertPacks||5;
+  const el = document.getElementById('lbl-list');
+  const threshold = STATE.settings.lowLabelAlertPacks||5;
 
   if(!list.length){
     el.innerHTML='<div class="empty"><div class="empty-icon">🏷️</div><div class="empty-text">No clients yet</div><div class="empty-sub">Add clients first</div></div>';
     return;
   }
 
-  el.innerHTML='';
+  el.innerHTML = '<div class="card">';
   list.forEach(c=>{
-    const cats=Object.keys(c.categories||{});
-    const card=document.createElement('div');
-    card.className='card';
+    const cats = Object.keys(c.categories||{});
+    const lines = cats.map(catId=>{
+      const ready = getPacksReady(c, catId);
+      const isLow = ready <= threshold;
+      return `<span style="color:${isLow?'var(--red)':'var(--text2)'}">` +
+        getCatName(catId) + ': <strong style="color:' +
+        (isLow?'var(--red)':'var(--text)') + '">' +
+        ready + ' packs</strong>' + (isLow?' ⚠️':'') + '</span>';
+    }).join(' &nbsp;·&nbsp; ');
 
-    let catHtml='';
-    cats.forEach(catId=>{
-      const remaining=getLabelsRemaining(c,catId);
-      const ready=getPacksReady(c,catId);
-      const total=Number(c.labels?.[catId]?.totalLabels||0);
-      const pct=total>0?Math.min(100,(remaining/total)*100):0;
-      const sheet=getSheet(catId);
-      const isLow=ready<=threshold;
-      catHtml+=`
-        <div style="background:var(--surface2);border-radius:10px;padding:12px;margin-bottom:8px">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-            <span style="font-size:13px;font-weight:700">${getCatName(catId)}</span>
-            <span class="badge ${isLow?'b-red':ready<50?'b-amber':'b-green'}">${ready} packs ready${isLow?' ⚠️':''}</span>
-          </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:8px;font-size:11px;text-align:center">
-            <div style="background:var(--surface);border-radius:7px;padding:6px">
-              <div style="color:var(--text2)">Total Labels</div><div style="font-weight:800">${remaining}</div>
-            </div>
-            <div style="background:var(--surface);border-radius:7px;padding:6px">
-              <div style="color:var(--text2)">Used</div><div style="font-weight:800;color:var(--accent)">${c.labels?.[catId]?.labelsUsed||0}</div>
-            </div>
-            <div style="background:var(--surface);border-radius:7px;padding:6px">
-              <div style="color:var(--text2)">Wasted</div><div style="font-weight:800;color:var(--red)">${c.labels?.[catId]?.labelsWasted||0}</div>
-            </div>
-          </div>
-          <div style="height:5px;background:var(--border);border-radius:99px;overflow:hidden;margin-bottom:8px">
-            <div style="height:100%;width:${pct}%;background:${pct>50?'var(--green)':pct>20?'var(--amber)':'var(--red)'};border-radius:99px;transition:width .5s"></div>
-          </div>
-          <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text2);margin-bottom:10px">
-            <span>${c.labels?.[catId]?.sheetsAdded||0} sheets · ${sheet?sheet.labelsPerSheet:'?'} labels/sheet</span>
-            <span>₹${sheet?sheet.pricePerSheet:'?'}/sheet</span>
-          </div>
-          <div style="display:flex;gap:8px">
-            <button class="btn-sm" style="flex:1" onclick="window.openAddSheetModal('${c.id}','${catId}')">+ Add Sheets</button>
-            <button class="btn-sm" style="flex:1;background:var(--red-d);color:var(--red);border:1px solid rgba(255,77,109,.2)" onclick="window.openLabelWastageModal('${c.id}','${catId}')">Mark Wastage</button>
-          </div>
-        </div>`;
-    });
-
-    card.innerHTML=`
-      <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
-        <div class="li-av" style="background:${colorFor(c.id)}">${initials(c.name)}</div>
-        <div><div style="font-size:15px;font-weight:800">${c.name}</div><div style="font-size:12px;color:var(--text2)">📍${c.location||'—'}</div></div>
-      </div>
-      ${catHtml}`;
-    el.appendChild(card);
+    el.innerHTML += '<div class="li" onclick="openLabelDetail('' + c.id + '')" style="cursor:pointer">' +
+      '<div class="li-av" style="background:' + colorFor(c.id) + '">' + initials(c.name) + '</div>' +
+      '<div class="li-info">' +
+        '<div class="li-name">' + c.name + '</div>' +
+        '<div class="li-sub" style="white-space:normal;line-height:1.6">' + lines + '</div>' +
+      '</div>' +
+      '</div>';
   });
+  el.innerHTML += '</div>';
 }
+
+function openLabelDetail(clientId) {
+  const c = STATE.clients.find(x=>x.id===clientId);
+  if(!c) return;
+  const cats = Object.keys(c.categories||{});
+  const threshold = STATE.settings.lowLabelAlertPacks||5;
+  let html = '';
+  cats.forEach(catId=>{
+    const l = c.labels?.[catId]||{};
+    const remaining = getLabelsRemaining(c, catId);
+    const ready = getPacksReady(c, catId);
+    const total = Number(l.totalLabels||0);
+    const pct = total>0 ? Math.min(100,(remaining/total)*100) : 0;
+    const sheet = getSheet(catId);
+    const isLow = ready<=threshold;
+    html += '<div style="background:var(--surface2);border-radius:12px;padding:14px;margin-bottom:12px">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+        '<span style="font-size:14px;font-weight:700">' + getCatName(catId) + '</span>' +
+        '<span class="badge ' + (isLow?'b-red':ready<20?'b-amber':'b-green') + '">' + ready + ' packs' + (isLow?' ⚠️':'') + '</span>' +
+      '</div>' +
+      '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px;text-align:center;font-size:11px">' +
+        '<div style="background:var(--surface);border-radius:7px;padding:7px"><div style="color:var(--text2)">Total</div><div style="font-weight:800">' + total + '</div></div>' +
+        '<div style="background:var(--surface);border-radius:7px;padding:7px"><div style="color:var(--text2)">Left</div><div style="font-weight:800;color:var(--green)">' + remaining + '</div></div>' +
+        '<div style="background:var(--surface);border-radius:7px;padding:7px"><div style="color:var(--text2)">Used</div><div style="font-weight:800;color:var(--accent)">' + (l.labelsUsed||0) + '</div></div>' +
+        '<div style="background:var(--surface);border-radius:7px;padding:7px"><div style="color:var(--text2)">Wasted</div><div style="font-weight:800;color:var(--red)">' + (l.labelsWasted||0) + '</div></div>' +
+      '</div>' +
+      '<div style="height:5px;background:var(--border);border-radius:99px;overflow:hidden;margin-bottom:8px">' +
+        '<div style="height:100%;width:' + pct + '%;background:' + (pct>50?'var(--green)':pct>20?'var(--amber)':'var(--red)') + ';border-radius:99px"></div>' +
+      '</div>' +
+      '<div style="font-size:11px;color:var(--text2);margin-bottom:10px">' +
+        (l.sheetsAdded||0) + ' sheets · ' + (sheet?sheet.labelsPerSheet:'?') + ' labels/sheet · ₹' + (sheet?sheet.pricePerSheet:'?') + '/sheet' +
+      '</div>' +
+      '<div style="display:flex;gap:8px">' +
+        '<button class="btn-sm" style="flex:1" onclick="closeModal('modal-label-detail');openAddSheetModal('' + c.id + '','' + catId + '')">+ Add Sheets</button>' +
+        '<button class="btn-sm" style="flex:1;background:var(--red-d);color:var(--red);border:1px solid rgba(255,77,109,.2)" onclick="closeModal('modal-label-detail');openLabelWastageModal('' + c.id + '','' + catId + '')">Wastage</button>' +
+      '</div>' +
+      '</div>';
+  });
+  document.getElementById('label-detail-client-name').textContent = c.name;
+  document.getElementById('label-detail-content').innerHTML = html;
+  document.getElementById('modal-label-detail').classList.add('show');
+}
+window.openLabelDetail = openLabelDetail;
+
+function closeModal(id) { document.getElementById(id)?.classList.remove('show'); }
+
 
 // ── ADD SHEETS MODAL ──────────────────────────────────────────
 function openAddSheetModal(clientId,catId) {
@@ -2698,44 +2740,73 @@ function openPayModal(clientId) {
 }
 
 function previewPayment() {
-  let amt=Number(document.getElementById('pay-amt').value||0);
-  if(amt<=0){document.getElementById('pay-preview-wrap').style.display='none';return;}
+  const totalOutstanding = (window._payOrders||[]).reduce((s,o)=>s+Number(o.amountPending||0),0);
+  let raw = Number(document.getElementById('pay-amt').value||0);
+  // Cap at total outstanding
+  if(raw > totalOutstanding) {
+    document.getElementById('pay-amt').value = totalOutstanding.toFixed(0);
+    raw = totalOutstanding;
+  }
+  if(raw<=0){document.getElementById('pay-preview-wrap').style.display='none';return;}
   document.getElementById('pay-preview-wrap').style.display='block';
-  let rem=amt,html='';
-  window._payOrders.forEach(o=>{
+  let rem=raw, html='';
+  (window._payOrders||[]).forEach(o=>{
     const pend=Number(o.amountPending||0);
     if(rem>=pend){html+=`<div class="pay-row"><span>${o.saleDate} (${fmt(o.totalRevenue)})</span><span class="badge b-green">Fully Paid</span></div>`;rem-=pend;}
     else if(rem>0){html+=`<div class="pay-row"><span>${o.saleDate} (${fmt(o.totalRevenue)})</span><span class="badge b-amber">${fmt(rem)} paid · ${fmt(pend-rem)} due</span></div>`;rem=0;}
-    else{html+=`<div class="pay-row"><span style="opacity:.5">${o.saleDate} (${fmt(o.totalRevenue)})</span><span class="badge b-red">Pending</span></div>`;}
+    else{html+=`<div class="pay-row"><span style="color:var(--text3)">${o.saleDate} (${fmt(o.totalRevenue)})</span><span class="badge b-red">Pending</span></div>`;}
   });
-  document.getElementById('pay-preview-rows').innerHTML=html;
-  const total=window._payOrders.reduce((s,o)=>s+Number(o.amountPending||0),0);
-  document.getElementById('pay-still').textContent=fmt(Math.max(0,total-amt));
+  document.getElementById('pay-preview-rows').innerHTML = html;
+  document.getElementById('pay-still').textContent = fmt(Math.max(0, totalOutstanding - raw));
 }
 
 async function submitPayment() {
-  const amt =Number(document.getElementById('pay-amt').value||0);
-  const date=document.getElementById('pay-date').value;
-  if(!amt||!date){toast('Enter amount and date',true);return;}
-  let rem=amt;
-  const updates={};
-  window._payOrders.forEach(o=>{
+  const amt  = Number(document.getElementById('pay-amt').value||0);
+  const date = document.getElementById('pay-date').value;
+  if(!amt || amt<=0) { toast('Enter a valid amount', true); return; }
+  if(!date)          { toast('Select payment date',  true); return; }
+  const totalOutstanding = (window._payOrders||[]).reduce((s,o)=>s+Number(o.amountPending||0),0);
+  if(amt > totalOutstanding) { toast('Amount cannot exceed outstanding balance', true); return; }
+
+  const btn = document.querySelector('#modal-payment .btn-primary');
+  if(btn) { btn.textContent='Saving…'; btn.disabled=true; }
+
+  let rem = amt;
+  const updates = {};
+  (window._payOrders||[]).forEach(o=>{
     if(rem<=0) return;
-    const pend=Number(o.amountPending||0),paid=Number(o.amountPaid||0);
-    const paying=Math.min(rem,pend);rem-=paying;
-    const newPaid=paid+paying,newPend=pend-paying;
-    const newStatus=newPend<=0?'paid':'partial';
-    updates[`sales/${o.id}/paymentStatus`]=newStatus;
-    updates[`sales/${o.id}/amountPaid`]=newPaid;
-    updates[`sales/${o.id}/amountPending`]=newPend;
-    updates[`sales/${o.id}/modifiedAt`]=nowISO();
-    updates[`sales/${o.id}/modifiedBy`]=STATE.user.name;
+    const pend=Number(o.amountPending||0);
+    const paid=Number(o.amountPaid||0);
+    const paying=Math.min(rem,pend);
+    rem -= paying;
+    const newPaid   = paid+paying;
+    const newPend   = pend-paying;
+    const newStatus = newPend<=0 ? 'paid' : 'partial';
+    updates['sales/'+o.id+'/paymentStatus'] = newStatus;
+    updates['sales/'+o.id+'/amountPaid']    = newPaid;
+    updates['sales/'+o.id+'/amountPending'] = newPend;
+    updates['sales/'+o.id+'/modifiedAt']    = nowISO();
+    updates['sales/'+o.id+'/modifiedBy']    = STATE.user.name;
   });
-  await DB.push('payments',{clientId:window._payCliId,date,amount:amt,notes:document.getElementById('pay-notes').value,createdAt:nowISO(),createdBy:STATE.user.name});
-  await DB.multiUpdate(updates);
-  toast('Payment recorded!');
-  document.getElementById('modal-payment').classList.remove('show');
-  window.dispatchEvent(new CustomEvent('data-changed'));
+
+  try {
+    await DB.push('payments', {
+      clientId: window._payCliId,
+      date, amount: amt,
+      notes: document.getElementById('pay-notes').value||'',
+      createdAt: nowISO(), createdBy: STATE.user.name
+    });
+    await DB.multiUpdate(updates);
+    document.getElementById('modal-payment').classList.remove('show');
+    toast('Payment of ' + fmt(amt) + ' recorded!');
+    await loadSales();
+    renderPayments();
+    updateSaleDot();
+  } catch(err) {
+    toast('Failed: ' + err.message, true);
+  } finally {
+    if(btn) { btn.textContent='Confirm Payment'; btn.disabled=false; }
+  }
 }
 
 window.openPayModal=openPayModal;
@@ -3269,7 +3340,15 @@ window.addEventListener('login-success',async(e)=>{
 });
 
 // Data changed
-window.addEventListener('data-changed',async()=>{await loadAll();if(currentPage==='sales')renderSales();if(currentPage==='payments')renderPayments();if(currentPage==='dashboard')renderDashboard();if(currentPage==='labels')renderLabels();});
+window.addEventListener('data-changed',async()=>{
+  await loadAll();
+  if(currentPage==='sales')     renderSales();
+  if(currentPage==='payments')  renderPayments();
+  if(currentPage==='dashboard') renderDashboard();
+  if(currentPage==='labels')    renderLabels();
+  if(currentPage==='clients')   renderClients();
+  if(currentPage==='inventory') renderInventory();
+});
 
 // Wire all functions to window
 window.checkPin=checkPin; window.goStep1=goStep1;
