@@ -3,16 +3,15 @@ import { DB, objToArr, fmt, today, nowISO, colorFor, initials } from './firebase
 import { STATE } from './state.js';
 import { toast, showConfirm, openModal, closeModal } from './ui.js';
 import { getCatName, labelCostPerPack } from './settings.js';
+import { auditLog } from './audit.js';
 
 // ── HELPERS ───────────────────────────────────────────────────
-// Only batches that are active AND have stock for at least one category the client uses
 function _batchesForClient(clientId) {
   const c = STATE.clients.find(x => x.id === clientId);
   if (!c) return [];
   const clientCats = Object.keys(c.categories || {});
   return STATE.batches.filter(b => {
     if (b.deleted) return false;
-    // Batch has one categoryId, must match client's categories AND have remaining stock
     return clientCats.includes(b.categoryId) && Number(b.qtyRemaining || 0) > 0;
   });
 }
@@ -50,10 +49,10 @@ export function renderSales() {
 
   el.innerHTML = '<div class="card">';
   list.forEach(s => {
-    const badge = s.paymentStatus === 'paid'   ? 'b-green' :
-                  s.paymentStatus === 'partial' ? 'b-amber' : 'b-red';
-    const label = s.paymentStatus === 'paid'   ? 'Paid' :
-                  s.paymentStatus === 'partial' ? 'Partial' : 'Pending';
+    const badge = s.paymentStatus === 'paid'    ? 'b-green' :
+                  s.paymentStatus === 'partial'  ? 'b-amber' : 'b-red';
+    const label = s.paymentStatus === 'paid'    ? 'Paid' :
+                  s.paymentStatus === 'partial'  ? 'Partial' : 'Pending';
     el.innerHTML +=
       '<div class="li" onclick="window.openSaleDetail(\'' + s.id + '\')" style="cursor:pointer">' +
         '<div class="li-av" style="background:' + colorFor(s.clientId || 'x') + '">' +
@@ -147,7 +146,6 @@ export function openSaleModal() {
   openModal('modal-sale');
 }
 
-// When client changes — update batch dropdown to only show relevant batches
 export function _onClientChange() {
   const clientId = document.getElementById('s-client')?.value;
   const bSel     = document.getElementById('s-batch');
@@ -172,12 +170,10 @@ export function _onClientChange() {
       return '<option value="' + b.id + '">' + b.batchNo + ' — ' + getCatName(b.categoryId) + ' (' + rem + ' packs left)</option>';
     }).join('');
 
-  // Reset pack rows
   document.getElementById('sale-pack-rows').innerHTML =
     '<div style="color:var(--text3);font-size:13px;padding:10px 0">Now select a batch</div>';
 }
 
-// When batch changes — build pack rows
 export function _onBatchChange() {
   const clientId = document.getElementById('s-client')?.value;
   const batchId  = document.getElementById('s-batch')?.value;
@@ -193,7 +189,6 @@ export function _onBatchChange() {
   const b = STATE.batches.find(x => x.id === batchId);
   if (!c || !b) return;
 
-  // Batch is flat — one categoryId
   const catId = b.categoryId;
   const cat   = c.categories?.[catId];
 
@@ -223,7 +218,8 @@ export function _onBatchChange() {
         ' data-sell="' + cat.sellingPrice + '"' +
         ' data-bcost="' + (b.totalCostPerPack || 0) + '"' +
         ' data-lcost="' + lblCost + '"' +
-        ' min="0" max="' + (b.qtyRemaining || 0) + '"' +
+        ' data-max-qty="' + (b.qtyRemaining || 0) + '"' +
+        ' min="1" max="' + (b.qtyRemaining || 0) + '"' +
         ' placeholder="0"' +
         ' oninput="window._calcSaleTotal()"/>' +
       '<div style="font-size:11px;color:var(--text2);margin-top:6px">' +
@@ -238,11 +234,15 @@ export function _onBatchChange() {
 export function _calcSaleTotal() {
   let rev = 0, cost = 0, packs = 0;
   document.querySelectorAll('#sale-pack-rows .pack-input').forEach(inp => {
-    const qty = Number(inp.value || 0);
-    if (!qty) return;
-    rev   += qty * Number(inp.dataset.sell  || 0);
-    cost  += qty * (Number(inp.dataset.bcost || 0) + Number(inp.dataset.lcost || 0));
-    packs += qty;
+    const qty    = Number(inp.value || 0);
+    const maxQty = Number(inp.dataset.maxQty || 0);
+    // fix #10 — clamp to max stock in real time
+    if (qty > maxQty) { inp.value = maxQty; }
+    const clamped = Math.min(qty, maxQty);
+    if (!clamped) return;
+    rev   += clamped * Number(inp.dataset.sell  || 0);
+    cost  += clamped * (Number(inp.dataset.bcost || 0) + Number(inp.dataset.lcost || 0));
+    packs += clamped;
   });
   const revEl    = document.getElementById('s-prev-rev');
   const costEl   = document.getElementById('s-prev-cost');
@@ -278,13 +278,15 @@ export async function submitSale() {
   const c = STATE.clients.find(x => x.id === clientId);
   const b = STATE.batches.find(x => x.id === batchId);
 
-  // Collect items using data-cat-id attribute (not id parsing)
   const items = {};
   let totalRevenue = 0, totalCost = 0, totalPacks = 0;
 
   document.querySelectorAll('#sale-pack-rows .pack-input').forEach(inp => {
-    const catId = inp.dataset.catId;   // safe — no string manipulation
-    const qty   = Number(inp.value || 0);
+    const catId  = inp.dataset.catId;
+    const rawQty = Number(inp.value || 0);
+    const maxQty = Number(inp.dataset.maxQty || 0);
+    // fix #10 — hard validation cap before save
+    const qty = Math.min(rawQty, maxQty);
     if (!catId || !qty) return;
 
     const sell     = Number(inp.dataset.sell  || 0);
@@ -314,6 +316,13 @@ export async function submitSale() {
 
   if (!totalPacks) { toast('Enter at least one quantity', true); return; }
 
+  // fix #10 — validate total packs against live batch remaining
+  const liveRemaining = Number(b?.qtyRemaining || 0);
+  if (totalPacks > liveRemaining) {
+    toast('Only ' + liveRemaining + ' packs available in this batch', true);
+    return;
+  }
+
   const grossProfit   = totalRevenue - totalCost;
   const payStatus     = document.getElementById('s-pay-status')?.value || 'paid';
   const amountPaid    = payStatus === 'paid'
@@ -325,27 +334,51 @@ export async function submitSale() {
   if (btn) { btn.textContent = 'Saving…'; btn.disabled = true; }
 
   try {
-    // 1. Save sale record
-    await DB.push('sales', {
-      clientId,  clientName: c?.name    || '',
-      batchId,   batchNo:    b?.batchNo || '',
-      saleDate,  items,      totalPacks,
-      totalRevenue, totalCost, grossProfit,
-      paymentStatus: payStatus, amountPaid, amountPending,
-      createdAt: nowISO(), createdBy:  STATE.user.name,
-      modifiedAt: nowISO(), modifiedBy: STATE.user.name,
-    });
+    // fix #5 — build one updates object; batch has single categoryId so
+    // there is only one entry writing to qtyRemaining — no overwrite risk.
+    // But we also re-fetch live batch value from Firebase to avoid stale data.
+    const liveBatch = await DB.get('batches/' + batchId);
+    if (!liveBatch) { toast('Batch not found', true); return; }
 
-    // 2. Update batch stock + label usage atomically
+    const liveQtyRemaining = Number(liveBatch.qtyRemaining || 0);
+    if (totalPacks > liveQtyRemaining) {
+      toast('Stock changed — only ' + liveQtyRemaining + ' packs available now', true);
+      return;
+    }
+
+    // Generate a sale key to include in atomic write
+    const saleKey = DB.pushKey('sales');
+
     const updates = {};
+
+    // Sale record
+    updates['sales/' + saleKey + '/clientId']      = clientId;
+    updates['sales/' + saleKey + '/clientName']    = c?.name || '';
+    updates['sales/' + saleKey + '/batchId']       = batchId;
+    updates['sales/' + saleKey + '/batchNo']       = b?.batchNo || '';
+    updates['sales/' + saleKey + '/saleDate']      = saleDate;
+    updates['sales/' + saleKey + '/items']         = items;
+    updates['sales/' + saleKey + '/totalPacks']    = totalPacks;
+    updates['sales/' + saleKey + '/totalRevenue']  = totalRevenue;
+    updates['sales/' + saleKey + '/totalCost']     = totalCost;
+    updates['sales/' + saleKey + '/grossProfit']   = grossProfit;
+    updates['sales/' + saleKey + '/paymentStatus'] = payStatus;
+    updates['sales/' + saleKey + '/amountPaid']    = amountPaid;
+    updates['sales/' + saleKey + '/amountPending'] = amountPending;
+    updates['sales/' + saleKey + '/createdAt']     = nowISO();
+    updates['sales/' + saleKey + '/createdBy']     = STATE.user.name;
+    updates['sales/' + saleKey + '/modifiedAt']    = nowISO();
+    updates['sales/' + saleKey + '/modifiedBy']    = STATE.user.name;
+
+    // Batch stock update — single write, no loop overwrite (fix #5)
+    updates['batches/' + batchId + '/qtyRemaining'] =
+      Math.max(0, liveQtyRemaining - totalPacks);
+    updates['batches/' + batchId + '/qtySold'] =
+      Number(liveBatch.qtySold || 0) + totalPacks;
+
+    // Label deductions — one entry per catId
     Object.entries(items).forEach(([catId, it]) => {
       if (!catId) return;
-      // Flat batch structure
-      updates['batches/' + batchId + '/qtyRemaining'] =
-        Math.max(0, Number(b?.qtyRemaining || 0) - it.qty);
-      updates['batches/' + batchId + '/qtySold'] =
-        Number(b?.qtySold || 0) + it.qty;
-      // Label deduction
       const cat        = STATE.settings.packCategories.find(x => x.id === catId);
       const labelsUsed = it.qty * (cat?.bottlesPerPack || 0);
       const existing   = Number(c?.labels?.[catId]?.labelsUsed || 0);
@@ -353,9 +386,11 @@ export async function submitSale() {
         existing + labelsUsed;
     });
 
-    if (Object.keys(updates).length > 0) {
-      await DB.multiUpdate(updates);
-    }
+    // Single atomic write
+    await DB.multiUpdate(updates);
+
+    await auditLog('CREATE', 'Sales',
+      (c?.name || clientId) + ' — ' + fmt(totalRevenue) + ' · ' + totalPacks + ' packs');
 
     toast('Sale saved! Revenue: ' + fmt(totalRevenue) + ' · Profit: ' + fmt(grossProfit));
     closeModal('modal-sale');
@@ -374,10 +409,10 @@ export function openSaleDetail(saleId) {
   const s = STATE.sales.find(x => x.id === saleId);
   if (!s) return;
 
-  const badge = s.paymentStatus === 'paid'   ? 'b-green' :
-                s.paymentStatus === 'partial' ? 'b-amber' : 'b-red';
-  const label = s.paymentStatus === 'paid'   ? 'Paid' :
-                s.paymentStatus === 'partial' ? 'Partial' : 'Pending';
+  const badge = s.paymentStatus === 'paid'    ? 'b-green' :
+                s.paymentStatus === 'partial'  ? 'b-amber' : 'b-red';
+  const label = s.paymentStatus === 'paid'    ? 'Paid' :
+                s.paymentStatus === 'partial'  ? 'Partial' : 'Pending';
 
   const itemRows = Object.values(s.items || {}).map(it =>
     '<div class="info-row">' +
@@ -403,29 +438,57 @@ export function openSaleDetail(saleId) {
     '<div class="info-row"><span class="info-label">Pending</span><span class="info-val" style="color:var(--red)">' + fmt(s.amountPending) + '</span></div>' +
     '<div class="info-row" style="border:none"><span class="info-label">Entered by</span><span class="info-val">' + (s.createdBy || '—') + '</span></div>' +
     '<div style="display:flex;gap:10px;margin-top:16px">' +
-      '<button class="btn-secondary" style="flex:1" onclick="window.openUpdatePayment()">Update Payment</button>' +
+      '<button class="btn-secondary" style="flex:1" onclick="window.openUpdatePaymentModal()">Update Payment</button>' +
       '<button class="btn-danger" style="flex:1" onclick="window.deleteSale()">Delete</button>' +
     '</div>';
 
   openModal('modal-sale-detail');
 }
 
-// ── UPDATE PAYMENT STATUS ─────────────────────────────────────
-export async function openUpdatePayment() {
+// ── UPDATE PAYMENT STATUS — modal instead of prompt() (fix #8) ─
+export function openUpdatePaymentModal() {
   const s = STATE.sales.find(x => x.id === window._editSaleId);
   if (!s) return;
 
-  const status = prompt(
-    'Update payment status\nCurrent: ' + s.paymentStatus +
-    '\n\nType: paid / partial / pending'
-  );
+  // Build inline update UI inside sale detail body
+  const body = document.getElementById('sale-detail-body');
+  body.innerHTML +=
+    '<div id="upd-pay-panel" style="margin-top:14px;padding:14px;background:var(--surface2);border-radius:12px">' +
+      '<div class="sec-title" style="margin-bottom:10px">Update Payment</div>' +
+      '<div class="form-group">' +
+        '<label class="form-label">Payment Status</label>' +
+        '<select class="form-select" id="upd-pay-status" onchange="window._toggleUpdPaidField()">' +
+          '<option value="paid"' +    (s.paymentStatus === 'paid'    ? ' selected' : '') + '>Paid in Full</option>' +
+          '<option value="partial"' + (s.paymentStatus === 'partial'  ? ' selected' : '') + '>Partial</option>' +
+          '<option value="pending"' + (s.paymentStatus === 'pending'  ? ' selected' : '') + '>Pending</option>' +
+        '</select>' +
+      '</div>' +
+      '<div class="form-group" id="upd-paid-wrap" style="display:' + (s.paymentStatus === 'partial' || s.paymentStatus === 'pending' ? 'block' : 'none') + '">' +
+        '<label class="form-label">Amount Paid (&#8377;)</label>' +
+        '<input class="form-input" type="number" inputmode="numeric" id="upd-paid-amt"' +
+          ' placeholder="0" value="' + (s.amountPaid || 0) + '" min="0" max="' + s.totalRevenue + '"/>' +
+      '</div>' +
+      '<button class="btn-primary" style="margin-top:4px" onclick="window._submitUpdPayment()">Confirm Update</button>' +
+    '</div>';
+
+  document.getElementById('upd-pay-panel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+export function _toggleUpdPaidField() {
+  const v    = document.getElementById('upd-pay-status')?.value;
+  const wrap = document.getElementById('upd-paid-wrap');
+  if (wrap) wrap.style.display = (v === 'partial' || v === 'pending') ? 'block' : 'none';
+}
+
+export async function _submitUpdPayment() {
+  const s      = STATE.sales.find(x => x.id === window._editSaleId);
+  if (!s) return;
+  const status = document.getElementById('upd-pay-status')?.value;
   if (!['paid','partial','pending'].includes(status)) return;
 
   let paid = s.totalRevenue;
   if (status === 'partial') {
-    const amt = prompt('Amount paid so far (₹)?');
-    if (!amt) return;
-    paid = Math.min(Number(amt), s.totalRevenue);
+    paid = Math.min(Number(document.getElementById('upd-paid-amt')?.value || 0), s.totalRevenue);
   }
   if (status === 'pending') paid = 0;
 
@@ -439,6 +502,7 @@ export async function openUpdatePayment() {
       modifiedAt:    nowISO(),
       modifiedBy:    STATE.user.name,
     });
+    await auditLog('UPDATE', 'Sales', s.clientName + ' — payment → ' + status);
     toast('Payment updated!');
     closeModal('modal-sale-detail');
     window.dispatchEvent(new CustomEvent('zp:data-changed'));
@@ -447,7 +511,7 @@ export async function openUpdatePayment() {
   }
 }
 
-// ── DELETE SALE ───────────────────────────────────────────────
+// ── DELETE SALE (fix #3 — fetch live batch data before restore) ─
 export async function deleteSale() {
   const s = STATE.sales.find(x => x.id === window._editSaleId);
   if (!s) return;
@@ -459,25 +523,31 @@ export async function deleteSale() {
   if (!ok) return;
 
   try {
-    // Restore batch stock and label counts
-    const b       = STATE.batches.find(x => x.id === s.batchId);
-    const c       = STATE.clients.find(x => x.id === s.clientId);
+    // fix #3 — fetch live batch AND client data from Firebase, not stale STATE
+    const [liveBatch, liveClient] = await Promise.all([
+      DB.get('batches/' + s.batchId),
+      DB.get('clients/' + s.clientId),
+    ]);
+
     const updates = {};
 
     Object.entries(s.items || {}).forEach(([catId, it]) => {
       if (!catId) return;
-      // Flat batch structure restore
-      if (b) {
+
+      // Restore batch stock using live values (fix #3)
+      if (liveBatch) {
         updates['batches/' + s.batchId + '/qtyRemaining'] =
-          Number(b.qtyRemaining || 0) + it.qty;
+          Number(liveBatch.qtyRemaining || 0) + it.qty;
         updates['batches/' + s.batchId + '/qtySold'] =
-          Math.max(0, Number(b.qtySold || 0) - it.qty);
+          Math.max(0, Number(liveBatch.qtySold || 0) - it.qty);
       }
+
+      // Restore label usage using live values (fix #3)
       const cat        = STATE.settings.packCategories.find(x => x.id === catId);
       const labelsUsed = it.qty * (cat?.bottlesPerPack || 0);
-      const existing   = Number(c?.labels?.[catId]?.labelsUsed || 0);
+      const existingUsed = Number(liveClient?.labels?.[catId]?.labelsUsed || 0);
       updates['clients/' + s.clientId + '/labels/' + catId + '/labelsUsed'] =
-        Math.max(0, existing - labelsUsed);
+        Math.max(0, existingUsed - labelsUsed);
     });
 
     if (Object.keys(updates).length > 0) {
@@ -485,6 +555,8 @@ export async function deleteSale() {
     }
 
     await DB.remove('sales/' + window._editSaleId);
+    await auditLog('DELETE', 'Sales', s.clientName + ' — ' + fmt(s.totalRevenue));
+
     toast('Sale deleted — stock and labels restored');
     closeModal('modal-sale-detail');
     window.dispatchEvent(new CustomEvent('zp:data-changed'));
@@ -493,13 +565,19 @@ export async function deleteSale() {
   }
 }
 
+// Legacy alias — kept so any old onclick="openUpdatePayment()" still works
+export const openUpdatePayment = openUpdatePaymentModal;
+
 // ── EXPOSE TO WINDOW ──────────────────────────────────────────
-window.openSaleDetail    = openSaleDetail;
-window.openSaleModal     = openSaleModal;
-window.submitSale        = submitSale;
-window.openUpdatePayment = openUpdatePayment;
-window.deleteSale        = deleteSale;
-window._onClientChange   = _onClientChange;
-window._onBatchChange    = _onBatchChange;
-window._calcSaleTotal    = _calcSaleTotal;
-window._togglePaidField  = _togglePaidField;
+window.openSaleDetail          = openSaleDetail;
+window.openSaleModal           = openSaleModal;
+window.submitSale              = submitSale;
+window.openUpdatePayment       = openUpdatePaymentModal;
+window.openUpdatePaymentModal  = openUpdatePaymentModal;
+window._toggleUpdPaidField     = _toggleUpdPaidField;
+window._submitUpdPayment       = _submitUpdPayment;
+window.deleteSale              = deleteSale;
+window._onClientChange         = _onClientChange;
+window._onBatchChange          = _onBatchChange;
+window._calcSaleTotal          = _calcSaleTotal;
+window._togglePaidField        = _togglePaidField;

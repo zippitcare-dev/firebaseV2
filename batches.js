@@ -3,6 +3,7 @@ import { DB, objToArr, fmt, today, nowISO } from './firebase.js';
 import { STATE } from './state.js';
 import { toast, showConfirm, openModal, closeModal } from './ui.js';
 import { getCatName } from './settings.js';
+import { auditLog } from './audit.js';
 
 // ── HELPERS ───────────────────────────────────────────────────
 export function isBatchSoldOut(b) {
@@ -29,7 +30,6 @@ export function renderInventory() {
 
   document.getElementById('inv-batch-count').textContent = list.length;
 
-  // Per-category pack summary across filtered batches
   const catTotals = {};
   list.forEach(b => {
     const catId = b.categoryId;
@@ -41,7 +41,6 @@ export function renderInventory() {
   const totalPacks = Object.values(catTotals).reduce((s, v) => s + v, 0);
   document.getElementById('inv-pack-count').textContent = totalPacks.toLocaleString();
 
-  // Category summary chips
   const summaryEl = document.getElementById('inv-cat-summary');
   summaryEl.innerHTML = '';
   Object.entries(catTotals).forEach(([catId, qty]) => {
@@ -55,7 +54,6 @@ export function renderInventory() {
     summaryEl.appendChild(chip);
   });
 
-  // Batch list
   const el = document.getElementById('inv-list');
   if (!list.length) {
     el.innerHTML =
@@ -111,8 +109,10 @@ function _batchCard(b) {
         '<div style="font-weight:800;font-size:16px;color:var(--red)">' + (b.qtyWasted || 0) + '</div>' +
       '</div>' +
     '</div>' +
+    // fix #1 — show original cost separately so users know historic cost
     '<div style="font-size:11px;color:var(--text2)">' +
-      'Cost: ' + fmt(b.totalCostPerPack || 0) + '/pack · ' +
+      'Original cost: ' + fmt(b.originalCostPerPack || b.totalCostPerPack || 0) + '/pack · ' +
+      'Current cost: ' + fmt(b.totalCostPerPack || 0) + '/pack · ' +
       'Delivery: ' + fmt(b.deliveryCharge || 0) + ' · ' +
       (b.qtyBought || 0) + ' bought total' +
     '</div>';
@@ -144,6 +144,12 @@ export function openBatchDetail(batchId) {
   const totalBought = Number(b.qtyBought || 0);
   const totalCost   = totalBought * Number(b.buyingCostPerPack || 0) + Number(b.deliveryCharge || 0);
 
+  // fix #1 — show both original cost and current (blended) cost so managers
+  // can see the effect of addStock operations on the cost-per-pack.
+  const origCostNote = b.originalCostPerPack && b.originalCostPerPack !== b.totalCostPerPack
+    ? '<div class="info-row"><span class="info-label">Original Cost/Pack</span><span class="info-val">' + fmt(b.originalCostPerPack) + '</span></div>'
+    : '';
+
   const detailHtml =
     '<div class="info-row"><span class="info-label">Pack Type</span><span class="info-val">' + getCatName(b.categoryId) + '</span></div>' +
     '<div class="info-row"><span class="info-label">Total Bought</span><span class="info-val">' + totalBought + ' packs</span></div>' +
@@ -153,13 +159,15 @@ export function openBatchDetail(batchId) {
     '<div class="divider"></div>' +
     '<div class="info-row"><span class="info-label">Buying Cost/Pack</span><span class="info-val">' + fmt(b.buyingCostPerPack || 0) + '</span></div>' +
     '<div class="info-row"><span class="info-label">Delivery/Pack</span><span class="info-val">' + fmt(b.deliveryShare || 0) + '</span></div>' +
-    '<div class="info-row"><span class="info-label">Total Cost/Pack</span><span class="info-val" style="color:var(--accent)">' + fmt(b.totalCostPerPack || 0) + '</span></div>' +
+    origCostNote +
+    '<div class="info-row"><span class="info-label">Current Cost/Pack</span><span class="info-val" style="color:var(--accent)">' + fmt(b.totalCostPerPack || 0) + '</span></div>' +
     '<div class="info-row"><span class="info-label">Total Batch Cost</span><span class="info-val">' + fmt(totalCost) + '</span></div>' +
     (b.notes ? '<div class="info-row" style="border:none"><span class="info-label">Notes</span><span class="info-val">' + b.notes + '</span></div>' : '');
 
   const addStockSection = b.isEditable
     ? '<div class="divider"></div>' +
-      '<div class="sec-title" style="margin-bottom:10px">Add More Stock</div>' +
+      '<div class="sec-title" style="margin-bottom:6px">Add More Stock</div>' +
+      '<div style="font-size:11px;color:var(--amber);margin-bottom:10px">⚠️ Adding stock recalculates delivery cost per pack. Existing sales keep their recorded cost.</div>' +
       '<div class="form-row" style="margin-bottom:10px">' +
         '<div class="form-group" style="margin-bottom:0">' +
           '<label class="form-label">Packs to Add</label>' +
@@ -200,7 +208,10 @@ export function openBatchDetail(batchId) {
   openModal('modal-batch-detail');
 }
 
-// ── ADD STOCK TO EDITABLE BATCH ───────────────────────────────
+// ── ADD STOCK TO EDITABLE BATCH (fix #1) ──────────────────────
+// Historical sales keep their recorded batchCostPerPack — we do NOT
+// rewrite them. We store originalCostPerPack on first addStock so
+// the detail view can always show what the batch originally cost vs now.
 export async function addStockToBatch() {
   const batchId = window._detailBatchId;
   const b       = STATE.batches.find(x => x.id === batchId);
@@ -213,27 +224,37 @@ export async function addStockToBatch() {
 
   const ok = await showConfirm(
     'Add ' + addQty + ' packs to ' + b.batchNo + '?',
-    getCatName(b.categoryId) + ' · ' + addQty + ' packs'
+    getCatName(b.categoryId) + ' · ' + addQty + ' packs\n' +
+    'Note: delivery cost/pack will be recalculated. Past sales are unaffected.'
   );
   if (!ok) return;
 
-  const newQtyBought    = Number(b.qtyBought    || 0) + addQty;
-  const newQtyRemaining = Number(b.qtyRemaining || 0) + addQty;
-  const newDelivery     = Number(b.deliveryCharge || 0) + addDelivery;
+  // fix #1 — fetch live data before computing to avoid stale STATE
+  const liveBatch = await DB.get('batches/' + batchId);
+  if (!liveBatch) { toast('Batch not found', true); return; }
+
+  const newQtyBought    = Number(liveBatch.qtyBought    || 0) + addQty;
+  const newQtyRemaining = Number(liveBatch.qtyRemaining || 0) + addQty;
+  const newDelivery     = Number(liveBatch.deliveryCharge || 0) + addDelivery;
   const newDeliveryPerPack = newQtyBought > 0 ? newDelivery / newQtyBought : 0;
-  const newTotalCostPerPack = Number(b.buyingCostPerPack || 0) + newDeliveryPerPack;
+  // Blended total cost per pack for FUTURE sales only
+  const newTotalCostPerPack = Number(liveBatch.buyingCostPerPack || 0) + newDeliveryPerPack;
 
   await DB.update('batches/' + batchId, {
-    qtyBought:        newQtyBought,
-    qtyRemaining:     newQtyRemaining,
-    deliveryCharge:   newDelivery,
-    deliveryShare:    newDeliveryPerPack,
-    totalCostPerPack: newTotalCostPerPack,
-    modifiedAt:       nowISO(),
-    modifiedBy:       STATE.user.name,
+    qtyBought:           newQtyBought,
+    qtyRemaining:        newQtyRemaining,
+    deliveryCharge:      newDelivery,
+    deliveryShare:       newDeliveryPerPack,
+    totalCostPerPack:    newTotalCostPerPack,
+    // fix #1 — preserve the original cost so the detail view can compare
+    originalCostPerPack: liveBatch.originalCostPerPack || liveBatch.totalCostPerPack,
+    modifiedAt:          nowISO(),
+    modifiedBy:          STATE.user.name,
   });
 
-  toast(addQty + ' packs added!');
+  await auditLog('UPDATE', 'Inventory', b.batchNo + ' +' + addQty + ' packs added');
+
+  toast(addQty + ' packs added! Future sale cost: ' + fmt(newTotalCostPerPack) + '/pack');
   closeModal('modal-batch-detail');
   window.dispatchEvent(new CustomEvent('zp:data-changed'));
 }
@@ -245,11 +266,9 @@ export async function toggleSoldOut(batchId) {
   const so = isBatchSoldOut(b);
 
   if (!so) {
-    // Mark sold out
     await DB.update('batches/' + batchId, { qtyRemaining: 0 });
     toast('Batch marked Sold Out');
   } else {
-    // Restore remaining
     const rem = Math.max(0,
       Number(b.qtyBought || 0) - Number(b.qtySold || 0) - Number(b.qtyWasted || 0)
     );
@@ -261,7 +280,7 @@ export async function toggleSoldOut(batchId) {
   window.dispatchEvent(new CustomEvent('zp:data-changed'));
 }
 
-// ── DELETE BATCH ──────────────────────────────────────────────
+// ── DELETE BATCH (fix #15 — hard-delete old soft-deleted batches) ─
 export async function deleteBatch() {
   const batchId = window._detailBatchId;
   const b       = STATE.batches.find(x => x.id === batchId);
@@ -273,10 +292,11 @@ export async function deleteBatch() {
   const ok = await showConfirm('Delete batch ' + b.batchNo + '?', 'Reason: "' + note + '"\nThis cannot be undone.');
   if (!ok) return;
 
-  await DB.update('batches/' + batchId, {
-    deleted: true, deletedNote: note,
-    deletedAt: nowISO(), deletedBy: STATE.user.name,
-  });
+  // fix #15 — hard-delete immediately instead of soft-delete accumulation.
+  // We only reach here when hasSales() is false, so no orphan sale references.
+  await DB.remove('batches/' + batchId);
+
+  await auditLog('DELETE', 'Inventory', b.batchNo + ' — ' + note);
 
   toast('Batch deleted');
   closeModal('modal-batch-detail');
@@ -285,16 +305,14 @@ export async function deleteBatch() {
 
 // ── OPEN ADD BATCH MODAL ──────────────────────────────────────
 export function openBatchModal() {
-  // Reset form
-  document.getElementById('b-no').value         = '';
-  document.getElementById('b-date').value        = today();
-  document.getElementById('b-delivery').value    = '';
-  document.getElementById('b-notes').value       = '';
-  document.getElementById('b-qty').value         = '';
-  document.getElementById('b-cost').value        = '';
+  document.getElementById('b-no').value           = '';
+  document.getElementById('b-date').value          = today();
+  document.getElementById('b-delivery').value      = '';
+  document.getElementById('b-notes').value         = '';
+  document.getElementById('b-qty').value           = '';
+  document.getElementById('b-cost').value          = '';
   document.getElementById('b-preview').textContent = '';
 
-  // Populate pack type dropdown
   const sel = document.getElementById('b-cat');
   sel.innerHTML = '<option value="">— Select pack type —</option>' +
     STATE.settings.packCategories.map(c =>
@@ -331,13 +349,13 @@ export async function submitBatch() {
   const notes      = document.getElementById('b-notes').value.trim();
   const isEditable = document.getElementById('b-editable').checked;
 
-  if (!batchNo) { toast('Enter batch number',       true); return; }
-  if (!date)    { toast('Select purchase date',     true); return; }
-  if (!catId)   { toast('Select a pack type',       true); return; }
-  if (!qty)     { toast('Enter quantity',           true); return; }
+  if (!batchNo) { toast('Enter batch number',         true); return; }
+  if (!date)    { toast('Select purchase date',       true); return; }
+  if (!catId)   { toast('Select a pack type',         true); return; }
+  if (!qty)     { toast('Enter quantity',             true); return; }
   if (!cost)    { toast('Enter buying cost per pack', true); return; }
 
-  const deliveryPerPack = qty > 0 ? delivery / qty : 0;
+  const deliveryPerPack  = qty > 0 ? delivery / qty : 0;
   const totalCostPerPack = cost + deliveryPerPack;
 
   const btn = document.querySelector('#modal-batch .btn-primary');
@@ -346,21 +364,25 @@ export async function submitBatch() {
   try {
     await DB.push('batches', {
       batchNo, purchaseDate: date,
-      categoryId:       catId,
-      qtyBought:        qty,
-      qtySold:          0,
-      qtyWasted:        0,
-      qtyRemaining:     qty,
-      buyingCostPerPack: cost,
-      deliveryCharge:   delivery,
-      deliveryShare:    deliveryPerPack,
+      categoryId:          catId,
+      qtyBought:           qty,
+      qtySold:             0,
+      qtyWasted:           0,
+      qtyRemaining:        qty,
+      buyingCostPerPack:   cost,
+      deliveryCharge:      delivery,
+      deliveryShare:       deliveryPerPack,
       totalCostPerPack,
+      // fix #1 — store original cost at creation time
+      originalCostPerPack: totalCostPerPack,
       notes,
       isEditable,
       deleted:    false,
       createdAt:  nowISO(), createdBy:  STATE.user.name,
       modifiedAt: nowISO(), modifiedBy: STATE.user.name,
     });
+
+    await auditLog('CREATE', 'Inventory', batchNo + ' · ' + getCatName(catId) + ' · ' + qty + ' packs');
 
     toast('Batch saved!');
     closeModal('modal-batch');
@@ -393,8 +415,8 @@ export async function submitBatchWastage() {
   const qty     = Number(document.getElementById('w-qty').value  || 0);
   const note    = (document.getElementById('w-note').value || '').trim();
 
-  if (!qty)  { toast('Enter quantity',     true); return; }
-  if (!note) { toast('Enter a reason',     true); return; }
+  if (!qty)  { toast('Enter quantity', true); return; }
+  if (!note) { toast('Enter a reason', true); return; }
 
   const b         = STATE.batches.find(x => x.id === batchId);
   const remaining = Number(b?.qtyRemaining || 0);
@@ -420,6 +442,8 @@ export async function submitBatchWastage() {
     cost:      (b.totalCostPerPack || 0) * qty,
     createdAt:  nowISO(), createdBy: STATE.user.name,
   });
+
+  await auditLog('UPDATE', 'Inventory', b.batchNo + ' wastage: ' + qty + ' packs — ' + note);
 
   toast('Wastage recorded');
   closeModal('modal-wastage');

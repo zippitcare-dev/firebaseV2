@@ -2,10 +2,10 @@
 import { DB, objToArr, fmt, today, nowISO, colorFor, initials } from './firebase.js';
 import { STATE } from './state.js';
 import { toast, showConfirm, openModal, closeModal } from './ui.js';
+import { auditLog } from './audit.js';
 
 // ── RENDER PAYMENTS PAGE ──────────────────────────────────────
 export function renderPayments() {
-  // Build per-client pending map
   const clientMap = {};
   STATE.sales
     .filter(s => s.paymentStatus !== 'paid' && Number(s.amountPending || 0) > 0)
@@ -43,7 +43,6 @@ export function renderPayments() {
 
   el.innerHTML = '';
   list.forEach(c => {
-    // Sort orders oldest first for FIFO display
     const sorted = [...c.orders].sort((a, b) =>
       (a.saleDate || '') > (b.saleDate || '') ? 1 : -1
     );
@@ -87,7 +86,6 @@ export function renderPayments() {
 
 // ── OPEN COLLECT PAYMENT MODAL ────────────────────────────────
 export function openPayModal(clientId) {
-  // Pending orders for this client, sorted oldest first (FIFO)
   const orders = STATE.sales
     .filter(s => s.clientId === clientId && s.paymentStatus !== 'paid' && Number(s.amountPending || 0) > 0)
     .sort((a, b) => (a.saleDate || '') > (b.saleDate || '') ? 1 : -1);
@@ -106,7 +104,6 @@ export function openPayModal(clientId) {
   document.getElementById('pay-notes').value              = '';
   document.getElementById('pay-preview-wrap').style.display = 'none';
 
-  // Store outstanding for cap validation
   window._payOutstanding = outstanding;
 
   openModal('modal-payment');
@@ -118,7 +115,6 @@ export function previewPayment() {
   const outstanding = window._payOutstanding || 0;
   const orders      = window._payOrders || [];
 
-  // Cap at outstanding
   if (raw > outstanding) {
     document.getElementById('pay-amt').value = outstanding.toFixed(0);
   }
@@ -164,7 +160,7 @@ export function previewPayment() {
   document.getElementById('pay-still').textContent = fmt(Math.max(0, outstanding - amt));
 }
 
-// ── SUBMIT PAYMENT ────────────────────────────────────────────
+// ── SUBMIT PAYMENT (fix #2 — fully atomic, single multiUpdate) ─
 export async function submitPayment() {
   const amt         = Number(document.getElementById('pay-amt')?.value || 0);
   const date        = document.getElementById('pay-date')?.value;
@@ -173,47 +169,56 @@ export async function submitPayment() {
   const orders      = window._payOrders || [];
   const clientId    = window._payClientId;
 
-  if (!amt || amt <= 0)     { toast('Enter a valid amount', true); return; }
-  if (!date)                { toast('Select payment date',  true); return; }
-  if (amt > outstanding)    { toast('Amount exceeds total outstanding of ' + fmt(outstanding), true); return; }
+  if (!amt || amt <= 0)  { toast('Enter a valid amount', true); return; }
+  if (!date)             { toast('Select payment date',  true); return; }
+  if (amt > outstanding) { toast('Amount exceeds total outstanding of ' + fmt(outstanding), true); return; }
 
   const btn = document.getElementById('pay-submit-btn');
   if (btn) { btn.textContent = 'Saving…'; btn.disabled = true; }
 
   try {
-    // Distribute FIFO — oldest order first
-    let rem     = amt;
+    // Build the payment record key so we can include it in the same atomic write
+    const payRef  = await DB.pushKey('payments'); // new helper — see firebase.js
+
+    // Build ALL updates — payment record + all sale status changes — in one object
     const updates = {};
+
+    // Payment record (fix #2 — included in same atomic multiUpdate)
+    updates['payments/' + payRef + '/clientId']   = clientId;
+    updates['payments/' + payRef + '/date']        = date;
+    updates['payments/' + payRef + '/amount']      = amt;
+    updates['payments/' + payRef + '/notes']       = notes;
+    updates['payments/' + payRef + '/createdAt']   = nowISO();
+    updates['payments/' + payRef + '/createdBy']   = STATE.user.name;
+
+    // Distribute FIFO — oldest order first
+    let rem = amt;
+    const cl = STATE.clients.find(c => c.id === clientId);
 
     orders.forEach(o => {
       if (rem <= 0) return;
-      if (!o.id) return; // guard empty id
-      const pend    = Number(o.amountPending || 0);
-      const paid    = Number(o.amountPaid    || 0);
-      const paying  = Math.min(rem, pend);
-      rem          -= paying;
+      if (!o.id) return;
+      const pend   = Number(o.amountPending || 0);
+      const paid   = Number(o.amountPaid    || 0);
+      const paying = Math.min(rem, pend);
+      rem         -= paying;
 
       const newPaid    = paid + paying;
       const newPending = pend - paying;
       const newStatus  = newPending <= 0 ? 'paid' : 'partial';
 
-      updates['sales/' + o.id + '/paymentStatus']  = newStatus;
-      updates['sales/' + o.id + '/amountPaid']     = newPaid;
-      updates['sales/' + o.id + '/amountPending']  = newPending;
-      updates['sales/' + o.id + '/modifiedAt']     = nowISO();
-      updates['sales/' + o.id + '/modifiedBy']     = STATE.user.name;
+      updates['sales/' + o.id + '/paymentStatus'] = newStatus;
+      updates['sales/' + o.id + '/amountPaid']    = newPaid;
+      updates['sales/' + o.id + '/amountPending'] = newPending;
+      updates['sales/' + o.id + '/modifiedAt']    = nowISO();
+      updates['sales/' + o.id + '/modifiedBy']    = STATE.user.name;
     });
 
-    // Save payment record first
-    await DB.push('payments', {
-      clientId, date, amount: amt, notes,
-      createdAt: nowISO(), createdBy: STATE.user.name,
-    });
+    // Single atomic write — either all succeed or all fail (fix #2)
+    await DB.multiUpdate(updates);
 
-    // Apply all sale updates atomically only if there are updates
-    if (Object.keys(updates).length > 0) {
-      await DB.multiUpdate(updates);
-    }
+    await auditLog('UPDATE', 'Payments',
+      'Collected ' + fmt(amt) + ' from ' + (cl?.name || clientId));
 
     toast('Payment of ' + fmt(amt) + ' recorded!');
     closeModal('modal-payment');
