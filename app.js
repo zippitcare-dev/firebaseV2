@@ -1,142 +1,333 @@
-import { STATE, emit } from './state.js';
-import { toast, setPageTitle, openModal, closeModal, escapeHtml } from './ui.js';
-import { loadUsers, renderLogin, logout, renderUsersPage } from './users.js';
-import { loadSettings, renderSettings } from './settings.js';
-import { loadBatches, renderStock, openBatchForm } from './batches.js';
-import { loadClients, renderClients, openClientForm } from './clients.js';
-import { renderLabels } from './labels.js';
-import { loadSales, renderSales, openSaleForm } from './sales.js';
-import { loadPayments, renderPayments } from './payments.js';
-import { loadExpenses, renderExpenses, openExpenseForm } from './expenses.js';
+// app.js — Main orchestrator (Step 9 — Final)
+import { DB, objToArr } from './firebase.js';
+import { STATE } from './state.js';
+import { toast, showConfirm, openModal, closeModal, initBackdropClose } from './ui.js';
+import { loadUsers, buildNumpad, checkPin, goStep1, openUsersModal, addUser } from './users.js';
+import { openSettingsModal, sAddPack, sRemovePack, sAddSheet, sRemoveSheet,
+         sAddExpCat, sRemoveExpCat, saveLowLabelThreshold } from './settings.js';
+import { renderInventory, openBatchModal, submitBatch, openBatchDetail,
+         toggleSoldOut, deleteBatch, openBatchWastageModal,
+         submitBatchWastage, _updateBatchPreview, addStockToBatch } from './batches.js';
+import { renderClients, openClientModal, submitClient, openClientDetail,
+         submitPriceUpdate, deleteClient } from './clients.js';
+import { renderLabels, openLabelDetail, openAddSheetModal, submitAddSheets,
+         openLabelWastageModal, submitLabelWastage } from './labels.js';
+import { renderSales, openSaleModal, submitSale, openSaleDetail,
+         openUpdatePayment, deleteSale, updateSaleDot,
+         _onClientChange, _onBatchChange,
+         _calcSaleTotal, _togglePaidField } from './sales.js';
+import { renderPayments, openPayModal, previewPayment, submitPayment } from './payments.js';
+import { renderExpenses, openExpModal, submitExpense, deleteExpense } from './expenses.js';
 import { renderProfit } from './profit.js';
-import { renderDashboard } from './dashboard.js';
-import { renderAudit } from './audit.js';
+import { renderDashboard, openSalesSummaryModal } from './dashboard.js';
+import { openAuditModal } from './audit.js';
 
-let currentPage = 'dashboard';
+window._confirmOk     = () => window._confirmResolve?.(true);
+window._confirmCancel = () => window._confirmResolve?.(false);
 
-async function boot() {
-  const theme = localStorage.getItem('zippit_theme');
-  if (theme === 'light') document.body.classList.add('light');
-
-  const splashTimer = new Promise(res => setTimeout(res, 1400));
-  await Promise.all([loadSettings(), loadUsers(), splashTimer]);
-
-  document.getElementById('splash').classList.add('hidden');
-  document.getElementById('login').classList.remove('hidden');
-  renderLogin();
+// THEME
+let _isLight = false;
+function toggleTheme() {
+  _isLight = !_isLight;
+  document.body.classList.toggle('light', _isLight);
+  document.getElementById('theme-btn').textContent = _isLight ? '🌙' : '☀️';
+  localStorage.setItem('zp-theme', _isLight ? 'light' : 'dark');
+}
+function _applyTheme() {
+  if (localStorage.getItem('zp-theme') === 'light') {
+    _isLight = true;
+    document.body.classList.add('light');
+    const btn = document.getElementById('theme-btn');
+    if (btn) btn.textContent = '🌙';
+  }
 }
 
-async function loadAll() {
-  await Promise.all([loadBatches(), loadClients(), loadSales(), loadExpenses(), loadPayments()]);
+// LOGO
+let _pendingLogoDataUrl = null;
+function openLogoModal() {
+  const saved = localStorage.getItem('zp-logo');
+  document.getElementById('logo-prev-text').style.display = saved ? 'none'  : 'block';
+  document.getElementById('logo-prev-img').style.display  = saved ? 'block' : 'none';
+  if (saved) document.getElementById('logo-prev-img').src = saved;
+  openModal('modal-logo');
 }
-
-function setActiveNav(page) {
-  document.querySelectorAll('.bottom-nav button').forEach(b => {
-    b.classList.toggle('active', b.dataset.page === page);
+function previewLogo(evt) {
+  const file = evt.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = e => {
+    _pendingLogoDataUrl = e.target.result;
+    document.getElementById('logo-prev-text').style.display = 'none';
+    document.getElementById('logo-prev-img').style.display  = 'block';
+    document.getElementById('logo-prev-img').src = _pendingLogoDataUrl;
+  };
+  reader.readAsDataURL(file);
+}
+function saveLogo() {
+  if (!_pendingLogoDataUrl) { toast('Choose an image first', true); return; }
+  localStorage.setItem('zp-logo', _pendingLogoDataUrl);
+  _applyLogo(_pendingLogoDataUrl);
+  closeModal('modal-logo');
+  toast('Logo saved!');
+}
+function removeLogo() {
+  localStorage.removeItem('zp-logo');
+  _pendingLogoDataUrl = null;
+  _applyLogo(null);
+  closeModal('modal-logo');
+  toast('Logo removed');
+}
+function _applyLogo(url) {
+  [['tb-logo-text','tb-logo-img'],['login-logo-text','login-logo-img']].forEach(([tid,iid]) => {
+    const t = document.getElementById(tid);
+    const i = document.getElementById(iid);
+    if (t) t.style.display = url ? 'none'  : 'block';
+    if (i) { i.style.display = url ? 'block' : 'none'; if (url) i.src = url; }
   });
 }
 
-function setUserAvatar() {
-  const el = document.getElementById('topbarUser');
-  if (!STATE.user) return;
-  el.style.background = STATE.user.color || '#6c63ff';
-  el.textContent = STATE.user.initials || (STATE.user.name||'?').slice(0,2).toUpperCase();
-}
+// NAVIGATION
+const PAGE_TITLES = {
+  dashboard:'Dashboard', inventory:'Stock', clients:'Clients',
+  sales:'Sales', labels:'Labels', more:'More',
+  payments:'Payments', expenses:'Expenses', profit:'Profit Report',
+};
+const FAB_PAGES = new Set(['inventory','clients','sales','expenses']);
+let _currentPage = 'dashboard';
 
-window.showPage = function(page) {
-  currentPage = page;
-  setActiveNav(page);
+function showPage(name) {
+  _currentPage = name;
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('on'));
+  document.getElementById('pg-' + name)?.classList.add('on');
+  document.querySelectorAll('.bnav-item').forEach(b => b.classList.remove('on'));
+  document.querySelector('.bnav-item[data-p="' + name + '"]')?.classList.add('on');
+  const titleEl = document.getElementById('tb-title');
+  if (titleEl) titleEl.textContent = PAGE_TITLES[name] || name;
   const fab = document.getElementById('fab');
-  fab.classList.remove('hidden');
-  switch (page) {
-    case 'dashboard': renderDashboard(); fab.classList.add('hidden'); break;
-    case 'stock':     renderStock(); break;
-    case 'clients':   renderClients(); break;
-    case 'sales':     renderSales(); break;
-    case 'labels':    renderLabels(); fab.classList.add('hidden'); break;
-    case 'more':      renderMore(); fab.classList.add('hidden'); break;
-    case 'payments':  renderPayments(); fab.classList.add('hidden'); break;
-    case 'expenses':  renderExpenses(); break;
-    case 'profit':    renderProfit(); fab.classList.add('hidden'); break;
-    case 'settings':  renderSettings(); fab.classList.add('hidden'); break;
-    case 'users':     renderUsersPage(); break;
-    case 'audit':     renderAudit(); fab.classList.add('hidden'); break;
-  }
-};
-
-window.onFabClick = () => {
-  switch (currentPage) {
-    case 'stock':    openBatchForm(); break;
-    case 'clients':  openClientForm(); break;
-    case 'sales':    openSaleForm(); break;
-    case 'expenses': openExpenseForm(); break;
-    case 'users':    window.openUserForm(); break;
-    default: openContextAdd();
-  }
-};
-function openContextAdd(){
-  openModal(`
-    <div class="modal">
-      <div class="modal-header"><div class="modal-title">Add new</div><button class="modal-close" onclick="closeModal()">×</button></div>
-      <div class="modal-body">
-        <div class="menu-item" onclick="closeModal();showPage('stock');setTimeout(()=>openBatchFormPub(),50)"><span>📦 Batch</span><span class="arr">›</span></div>
-        <div class="menu-item" onclick="closeModal();showPage('clients');setTimeout(()=>openClientFormPub(),50)"><span>👥 Client</span><span class="arr">›</span></div>
-        <div class="menu-item" onclick="closeModal();showPage('sales');setTimeout(()=>openSaleFormPub(),50)"><span>🧾 Sale</span><span class="arr">›</span></div>
-        <div class="menu-item" onclick="closeModal();showPage('expenses');setTimeout(()=>openExpenseFormPub(),50)"><span>💸 Expense</span><span class="arr">›</span></div>
-      </div>
-    </div>
-  `);
-}
-window.openBatchFormPub = openBatchForm;
-window.openClientFormPub = openClientForm;
-window.openSaleFormPub = openSaleForm;
-window.openExpenseFormPub = openExpenseForm;
-
-function renderMore() {
-  setPageTitle('More');
-  const role = STATE.user.role;
-  const c = document.getElementById('content');
-  const isOwner = role==='owner';
-  const isStaff = role==='staff';
-  c.innerHTML = `
-    ${!isStaff ? `
-      <div class="menu-item" onclick="showPage('payments')"><span>💰 Pending Payments</span><span class="arr">›</span></div>
-      <div class="menu-item" onclick="showPage('expenses')"><span>💸 Expenses</span><span class="arr">›</span></div>
-      <div class="menu-item" onclick="showPage('profit')"><span>📊 Profit Report</span><span class="arr">›</span></div>
-    ` : ''}
-    ${isOwner ? `
-      <div class="section-h"><h3>Owner</h3></div>
-      <div class="menu-item" onclick="showPage('settings')"><span>⚙️ Settings</span><span class="arr">›</span></div>
-      <div class="menu-item" onclick="showPage('users')"><span>👤 Users & PINs</span><span class="arr">›</span></div>
-      <div class="menu-item" onclick="showPage('audit')"><span>📜 Audit Log</span><span class="arr">›</span></div>
-    ` : ''}
-    <div class="section-h"><h3>Account</h3></div>
-    <div class="menu-item" onclick="window.toggleTheme()"><span>🎨 Toggle theme</span><span class="arr">›</span></div>
-    <div class="menu-item" onclick="window.dispatchEvent(new CustomEvent('logout'))"><span>🚪 Logout</span><span class="arr">›</span></div>
-  `;
+  if (fab) fab.classList.toggle('hide', !FAB_PAGES.has(name));
+  if (name === 'dashboard') renderDashboard();
+  if (name === 'inventory') renderInventory();
+  if (name === 'clients')   renderClients();
+  if (name === 'sales')     renderSales();
+  if (name === 'labels')    renderLabels();
+  if (name === 'payments')  renderPayments();
+  if (name === 'expenses')  renderExpenses();
+  if (name === 'profit')    renderProfit();
 }
 
-window.addEventListener('login-success', async () => {
-  setUserAvatar();
-  await loadAll();
-  window.showPage('dashboard');
-  // Live sync: refresh on any change
-  ['batches','clients','sales','expenses','payments','settings','users'].forEach(path => {
-    let first = true;
-    import('./firebase.js').then(({ DB }) => {
-      DB.listen(path, () => {
-        if (first) { first = false; return; }
-        loadAll().then(() => {
-          if (currentPage) window.showPage(currentPage);
-        });
-      });
-    });
+function openAddModal() {
+  const actions = {
+    inventory: openBatchModal,
+    clients:   openClientModal,
+    sales:     openSaleModal,
+    expenses:  openExpModal,
+  };
+  actions[_currentPage]?.();
+}
+
+// ROLES
+function _setupRoles() {
+  const role = STATE.user?.role;
+  if (role === 'staff') {
+    ['menu-pay','menu-exp','menu-profit','owner-tools'].forEach(id =>
+      document.getElementById(id)?.classList.add('hide'));
+  } else if (role === 'partner') {
+    document.getElementById('owner-tools')?.classList.add('hide');
+  }
+}
+
+// LOAD ALL DATA
+async function loadAll() {
+  const [batches, clients, sales, expenses, payments] = await Promise.all([
+    DB.get('batches'), DB.get('clients'), DB.get('sales'),
+    DB.get('expenses'), DB.get('payments'),
+  ]);
+  STATE.batches  = objToArr(batches).filter(b => !b.deleted);
+  STATE.clients  = objToArr(clients).filter(c => c.active !== false);
+  STATE.sales    = objToArr(sales);
+  STATE.expenses = objToArr(expenses);
+  STATE.payments = objToArr(payments);
+}
+
+// SETTINGS
+async function loadSettings() {
+  const data = await DB.get('settings');
+  if (data) {
+    STATE.settings.packCategories     = data.packCategories     || _defaultPackCats();
+    STATE.settings.labelSheets        = data.labelSheets        || _defaultSheets();
+    STATE.settings.expenseCategories  = data.expenseCategories  || _defaultExpCats();
+    STATE.settings.lowLabelAlertPacks = data.lowLabelAlertPacks ?? 5;
+  } else {
+    STATE.settings.packCategories     = _defaultPackCats();
+    STATE.settings.labelSheets        = _defaultSheets();
+    STATE.settings.expenseCategories  = _defaultExpCats();
+    STATE.settings.lowLabelAlertPacks = 5;
+    await DB.set('settings', STATE.settings);
+  }
+}
+function _defaultPackCats() {
+  return [
+    {id:'sq1l', model:'Square', size:'1L',   bottlesPerPack:12},
+    {id:'sq500',model:'Square', size:'500ml',bottlesPerPack:24},
+    {id:'sq250',model:'Square', size:'250ml',bottlesPerPack:35},
+    {id:'pr1l', model:'Premium',size:'1L',   bottlesPerPack:12},
+    {id:'pr500',model:'Premium',size:'500ml',bottlesPerPack:24},
+    {id:'pr250',model:'Premium',size:'250ml',bottlesPerPack:35},
+  ];
+}
+function _defaultSheets() {
+  return [
+    {id:'ls_sq1l', catId:'sq1l', labelsPerSheet:24,pricePerSheet:25},
+    {id:'ls_sq500',catId:'sq500',labelsPerSheet:44,pricePerSheet:25},
+    {id:'ls_sq250',catId:'sq250',labelsPerSheet:60,pricePerSheet:25},
+    {id:'ls_pr1l', catId:'pr1l', labelsPerSheet:15,pricePerSheet:25},
+    {id:'ls_pr500',catId:'pr500',labelsPerSheet:30,pricePerSheet:25},
+    {id:'ls_pr250',catId:'pr250',labelsPerSheet:48,pricePerSheet:25},
+  ];
+}
+function _defaultExpCats() {
+  return ['Vehicle','Salary','Utilities','Packaging','Maintenance','Other'];
+}
+
+// MONTH PICKER
+function _initMonthPicker() {
+  const months = ['January','February','March','April','May','June',
+                  'July','August','September','October','November','December'];
+  const now = new Date();
+  const mSel = document.getElementById('dash-month');
+  const ySel = document.getElementById('dash-year');
+  if (!mSel || !ySel) return;
+  mSel.innerHTML = '<option value="all">All Months</option>';
+  months.forEach((m, i) => {
+    const o = document.createElement('option');
+    o.value = i+1; o.textContent = m;
+    if (i+1 === now.getMonth()+1) o.selected = true;
+    mSel.appendChild(o);
   });
-});
-window.addEventListener('data-changed', async () => {
+  ySel.innerHTML = '<option value="all">All Years</option>';
+  for (let y = now.getFullYear(); y >= now.getFullYear()-4; y--) {
+    const o = document.createElement('option');
+    o.value = y; o.textContent = y;
+    if (y === now.getFullYear()) o.selected = true;
+    ySel.appendChild(o);
+  }
+}
+
+// LOGOUT
+function logout() {
+  STATE.user = null;
+  document.getElementById('app').classList.remove('show');
+  document.getElementById('login').style.display = '';
+  document.getElementById('login').classList.remove('out');
+  document.getElementById('step-user').style.display = 'block';
+  document.getElementById('step-pin').style.display  = 'none';
+  document.getElementById('ls2').classList.remove('on');
+  document.querySelectorAll('.user-btn').forEach(b => b.classList.remove('sel'));
+  ['menu-pay','menu-exp','menu-profit','owner-tools'].forEach(id =>
+    document.getElementById(id)?.classList.remove('hide'));
+}
+
+// BOOT
+async function boot() {
+  _applyTheme();
+  const savedLogo = localStorage.getItem('zp-logo');
+  if (savedLogo) _applyLogo(savedLogo);
+  initBackdropClose();
+  await Promise.all([
+    new Promise(r => setTimeout(r, 2000)),
+    loadSettings(),
+    loadUsers(),
+  ]);
+  const splash = document.getElementById('splash');
+  splash.classList.add('out');
+  setTimeout(() => { splash.style.display = 'none'; }, 450);
+  buildNumpad();
+  _initMonthPicker();
+}
+
+// LOGIN SUCCESS
+window.addEventListener('zp:login', async e => {
+  const user = e.detail;
+  document.getElementById('login').classList.add('out');
+  setTimeout(() => { document.getElementById('login').style.display = 'none'; }, 400);
+  document.getElementById('app').classList.add('show');
+  document.getElementById('chip-av').textContent      = user.initials || user.name.slice(0,2);
+  document.getElementById('chip-av').style.background = user.color || '#6c63ff';
+  document.getElementById('chip-name').textContent    = user.name;
+  document.getElementById('logout-sub').textContent   = user.name + ' · ' + user.role;
+  _setupRoles();
   await loadAll();
-  window.showPage(currentPage);
+  updateSaleDot();
+  renderDashboard();
 });
-window.addEventListener('logout', () => logout());
+
+// DATA CHANGED
+window.addEventListener('zp:data-changed', async () => {
+  await loadAll();
+  updateSaleDot();
+  const renders = {
+    dashboard: renderDashboard, inventory: renderInventory,
+    clients:   renderClients,   sales:     renderSales,
+    labels:    renderLabels,    payments:  renderPayments,
+    expenses:  renderExpenses,  profit:    renderProfit,
+  };
+  renders[_currentPage]?.();
+});
+
+// EXPOSE TO WINDOW
+window.checkPin              = checkPin;
+window.goStep1               = goStep1;
+window.showPage              = showPage;
+window.openAddModal          = openAddModal;
+window.toggleTheme           = toggleTheme;
+window.logout                = logout;
+window.openLogoModal         = openLogoModal;
+window.previewLogo           = previewLogo;
+window.saveLogo              = saveLogo;
+window.removeLogo            = removeLogo;
+window.openUsersModal        = openUsersModal;
+window.addUser               = addUser;
+window.openSettingsModal     = openSettingsModal;
+window.sAddPack              = sAddPack;
+window.sAddSheet             = sAddSheet;
+window.sAddExpCat            = sAddExpCat;
+window.saveLowLabelThreshold = saveLowLabelThreshold;
+window.openBatchModal        = openBatchModal;
+window.submitBatch           = submitBatch;
+window.openBatchDetail       = openBatchDetail;
+window.toggleSoldOut         = toggleSoldOut;
+window.deleteBatch           = deleteBatch;
+window.openBatchWastageModal = openBatchWastageModal;
+window.submitBatchWastage    = submitBatchWastage;
+window._updateBatchPreview   = _updateBatchPreview;
+window.addStockToBatch       = addStockToBatch;
+window.openClientModal       = openClientModal;
+window.submitClient          = submitClient;
+window.openClientDetail      = openClientDetail;
+window.submitPriceUpdate     = submitPriceUpdate;
+window.deleteClient          = deleteClient;
+window.openLabelDetail       = openLabelDetail;
+window.openAddSheetModal     = openAddSheetModal;
+window.submitAddSheets       = submitAddSheets;
+window.openLabelWastageModal = openLabelWastageModal;
+window.submitLabelWastage    = submitLabelWastage;
+window.openSaleModal         = openSaleModal;
+window.submitSale            = submitSale;
+window.openSaleDetail        = openSaleDetail;
+window.openUpdatePayment     = openUpdatePayment;
+window.deleteSale            = deleteSale;
+window._onClientChange       = _onClientChange;
+window._onBatchChange        = _onBatchChange;
+window._calcSaleTotal        = _calcSaleTotal;
+window._togglePaidField      = _togglePaidField;
+window.openPayModal          = openPayModal;
+window.previewPayment        = previewPayment;
+window.submitPayment         = submitPayment;
+window.openExpModal          = openExpModal;
+window.submitExpense         = submitExpense;
+window.deleteExpense         = deleteExpense;
+window.openEditExp           = (id) => openExpModal(id);
+window.openAuditModal        = openAuditModal;
+window.openSalesSummaryModal = openSalesSummaryModal;
 
 document.addEventListener('DOMContentLoaded', boot);

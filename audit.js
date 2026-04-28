@@ -1,33 +1,66 @@
-import { DB, nowISO, objToArr } from './firebase.js';
+// audit.js
+import { DB, objToArr, nowISO } from './firebase.js';
 import { STATE } from './state.js';
-import { setPageTitle, skeleton, empty, escapeHtml } from './ui.js';
+import { openModal } from './ui.js';
 
-export async function logAudit(action, section, recordId, detail='') {
-  if (!STATE.user) return;
+// ── LOG AN AUDIT EVENT ────────────────────────────────────────
+export async function auditLog(action, section, detail) {
   try {
     await DB.push('audit', {
-      action, section, recordId,
-      detail: String(detail).slice(0, 300),
-      user: STATE.user.name,
-      userId: STATE.user.id,
+      action,   // CREATE | UPDATE | DELETE
+      section,  // Inventory | Clients | Sales | Payments | Expenses | Settings | Users
+      detail:   String(detail || '').slice(0, 120),
+      user:     STATE.user?.name || 'system',
       timestamp: nowISO(),
     });
-  } catch (e) { console.warn('audit fail', e); }
+  } catch (_) {
+    // Audit log failure must never break the app
+  }
 }
 
-export async function renderAudit() {
-  setPageTitle('Audit Log');
-  const c = document.getElementById('content');
-  c.innerHTML = skeleton(5);
+// ── OPEN AUDIT MODAL ──────────────────────────────────────────
+export async function openAuditModal() {
+  openModal('modal-audit');
+
+  const el = document.getElementById('audit-list');
+  el.innerHTML =
+    '<div class="skel" style="height:50px;border-radius:8px;margin-bottom:8px"></div>' +
+    '<div class="skel" style="height:50px;border-radius:8px;margin-bottom:8px"></div>' +
+    '<div class="skel" style="height:50px;border-radius:8px"></div>';
+
   const data = await DB.get('audit');
-  const list = objToArr(data).sort((a,b) => (b.timestamp||'').localeCompare(a.timestamp||'')).slice(0,200);
-  if (!list.length) { c.innerHTML = empty('📜', 'No audit entries yet'); return; }
-  c.innerHTML = list.map(a => {
-    const t = new Date(a.timestamp);
-    const time = isNaN(t) ? '' : t.toLocaleString('en-IN', { dateStyle:'short', timeStyle:'short' });
-    return `<div class="audit-row">
-      <div class="top"><span>${escapeHtml(a.action)} · ${escapeHtml(a.section)}</span><span style="color:var(--text2);font-weight:500">${time}</span></div>
-      <div class="det">by ${escapeHtml(a.user||'?')} ${a.detail?'· '+escapeHtml(a.detail):''}</div>
-    </div>`;
-  }).join('');
+  const rows = objToArr(data)
+    .sort((a, b) => (b.timestamp || '') > (a.timestamp || '') ? 1 : -1)
+    .slice(0, 80);
+
+  if (!rows.length) {
+    el.innerHTML =
+      '<div class="empty">' +
+        '<div class="empty-icon">&#128203;</div>' +
+        '<div class="empty-text">No audit records yet</div>' +
+        '<div class="empty-sub">Actions will appear here after data is entered</div>' +
+      '</div>';
+    return;
+  }
+
+  const cls = { CREATE: 'a-create', UPDATE: 'a-update', DELETE: 'a-delete' };
+
+  el.innerHTML = rows.map(r =>
+    '<div style="padding:11px 0;border-bottom:1px solid var(--border)">' +
+      '<div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">' +
+        '<span class="' + (cls[r.action] || 'a-update') + '">' + (r.action || 'UPDATE') + '</span>' +
+        '<span style="font-size:13px;font-weight:700;color:var(--text)">' + (r.section || '—') + '</span>' +
+        '<span style="font-size:12px;color:var(--text2)">&middot; ' + (r.user || '—') + '</span>' +
+      '</div>' +
+      (r.detail
+        ? '<div style="font-size:12px;color:var(--text2);margin-bottom:3px">' + r.detail + '</div>'
+        : '') +
+      '<div style="font-size:11px;color:var(--text3)">' +
+        new Date(r.timestamp).toLocaleString('en-IN') +
+      '</div>' +
+    '</div>'
+  ).join('');
 }
+
+// ── EXPOSE TO WINDOW ──────────────────────────────────────────
+window.openAuditModal = openAuditModal;

@@ -1,19 +1,18 @@
+// state.js — Single source of truth for all app data
 export const STATE = {
-  user: null,
-  users: [],
-  settings: {
-    packCategories: [],
-    labelSheets: [],
-    expenseCategories: [],
-    lowLabelAlertPacks: 5,
-  },
-  batches: [],
-  clients: [],
-  sales: [],
-  expenses: [],
-  payments: [],
-};
+  user:     null,   // currently logged-in user object
+  users:    [],     // all active users from Firebase
 
-export function emit(name, data) {
-  window.dispatchEvent(new CustomEvent(name, { detail: data }));
-}
+  settings: {
+    packCategories:     [],  // [{id, model, size, bottlesPerPack}]
+    labelSheets:        [],  // [{id, catId, labelsPerSheet, pricePerSheet}]
+    expenseCategories:  [],  // [string]
+    lowLabelAlertPacks: 5,   // alert threshold
+  },
+
+  batches:  [],   // inventory batches
+  clients:  [],   // clients
+  sales:    [],   // sales records
+  expenses: [],   // expenses
+  payments: [],   // payment records
+};

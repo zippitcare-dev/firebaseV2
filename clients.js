@@ -1,189 +1,334 @@
-import { DB, objToArr, nowISO, fmt, colorFor, initials } from './firebase.js';
-import { STATE, emit } from './state.js';
-import { toast, openModal, closeModal, confirmDialog, setPageTitle, empty, escapeHtml } from './ui.js';
-import { getCategory } from './settings.js';
-import { logAudit } from './audit.js';
+// clients.js
+import { DB, objToArr, fmt, today, nowISO, colorFor, initials } from './firebase.js';
+import { STATE } from './state.js';
+import { toast, showConfirm, openModal, closeModal } from './ui.js';
+import { getCatName } from './settings.js';
 
-let cFilter = 'all';   // all | pending
-let cSort   = 'recent'; // recent | az
-let cQuery  = '';
-
-export async function loadClients() {
-  const data = await DB.get('clients');
-  STATE.clients = objToArr(data);
-  return STATE.clients;
-}
-
-export function clientPending(clientId) {
-  return STATE.sales.filter(s => s.clientId===clientId).reduce((sum,s)=>sum+Number(s.amountPending||0),0);
-}
-export function clientOrders(clientId) { return STATE.sales.filter(s => s.clientId===clientId).length; }
-export function clientRevenue(clientId) { return STATE.sales.filter(s=>s.clientId===clientId).reduce((sum,s)=>sum+Number(s.totalRevenue||0),0); }
-
+// ── RENDER CLIENTS PAGE ───────────────────────────────────────
 export function renderClients() {
-  setPageTitle('Clients');
-  const c = document.getElementById('content');
-  let list = STATE.clients.filter(x => x.active !== false);
-  if (cFilter === 'pending') list = list.filter(x => clientPending(x.id) > 0);
-  if (cQuery) list = list.filter(x => (x.name||'').toLowerCase().includes(cQuery.toLowerCase()) || (x.location||'').toLowerCase().includes(cQuery.toLowerCase()));
-  if (cSort === 'az') list.sort((a,b)=>(a.name||'').localeCompare(b.name||''));
-  else list.sort((a,b)=>(b.createdAt||'').localeCompare(a.createdAt||''));
+  _wireChips();
 
-  c.innerHTML = `
-    <div class="chips">
-      <button class="chip ${cFilter==='all'?'active':''}" onclick="setCFilter('all')">All</button>
-      <button class="chip ${cFilter==='pending'?'active':''}" onclick="setCFilter('pending')">Pending</button>
-    </div>
-    <div class="searchbar"><input id="cSearch" placeholder="Search name or location" value="${escapeHtml(cQuery)}" /></div>
-    <div class="sortbar">
-      <select id="cSortSel" onchange="setCSort(this.value)">
-        <option value="recent" ${cSort==='recent'?'selected':''}>Recent first</option>
-        <option value="az" ${cSort==='az'?'selected':''}>A → Z</option>
-      </select>
-    </div>
-    ${list.length ? list.map(x => {
-      const pending = clientPending(x.id);
-      const orders = clientOrders(x.id);
-      return `<div class="card" onclick="openClientDetail('${x.id}')">
-        <div class="card-row">
-          <div style="display:flex;gap:10px;align-items:center;min-width:0">
-            <div class="user-avatar" style="width:42px;height:42px;font-size:14px;background:${colorFor(x.name)}">${initials(x.name)}</div>
-            <div style="min-width:0">
-              <div class="t" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(x.name)}</div>
-              <div class="s">${escapeHtml(x.location||'—')} · ${orders} orders</div>
-            </div>
-          </div>
-          <span class="pill ${pending>0?'red':'green'}">${pending>0?fmt(pending):'Clear'}</span>
-        </div>
-      </div>`;
-    }).join('') : empty('👥','No clients','Tap + to add a client')}
-  `;
-  const s = document.getElementById('cSearch');
-  s.addEventListener('input', e => { cQuery = e.target.value; renderClients(); s.focus(); });
-}
-window.setCFilter = (k) => { cFilter = k; renderClients(); };
-window.setCSort = (k) => { cSort = k; renderClients(); };
+  const filter = document.querySelector('#cli-chips .chip-f.on')?.dataset.f || 'all';
+  const sort   = document.getElementById('cli-sort')?.value || 'recent';
+  const search = (document.getElementById('cli-search')?.value || '').toLowerCase();
 
-export function openClientForm(id=null) {
-  const x = id ? STATE.clients.find(c=>c.id===id) : null;
-  const cats = STATE.settings.packCategories;
-  openModal(`
-    <div class="modal">
-      <div class="modal-header"><div class="modal-title">${id?'Edit Client':'New Client'}</div><button class="modal-close" onclick="closeModal()">×</button></div>
-      <div class="modal-body">
-        <label class="lbl">Name</label><input id="cName" value="${escapeHtml(x?.name||'')}" />
-        <label class="lbl">Location</label><input id="cLoc" value="${escapeHtml(x?.location||'')}" />
-        <label class="lbl">Phone</label><input id="cPh" type="tel" inputmode="tel" value="${escapeHtml(x?.phone||'')}" />
-        <label class="lbl">Notes</label><textarea id="cNotes" rows="2">${escapeHtml(x?.notes||'')}</textarea>
-        <div class="section-h"><h3>Selling prices (optional)</h3></div>
-        ${cats.map(p => {
-          const cur = x?.categories?.[p.id]?.sellingPrice || '';
-          return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
-            <div style="font-size:13px;font-weight:600">${escapeHtml(p.model+' '+p.size)}</div>
-            <input data-cat="${p.id}" type="number" inputmode="numeric" placeholder="₹/pack" value="${cur}" style="max-width:120px" />
-          </div>`;
-        }).join('')}
-      </div>
-      <div class="modal-actions">
-        <button class="btn-ghost" onclick="closeModal()">Cancel</button>
-        <button class="btn-primary" onclick="submitClient('${id||''}')">${id?'Save':'Add Client'}</button>
-      </div>
-    </div>
-  `);
+  let list = STATE.clients.filter(c => {
+    if (search && !c.name?.toLowerCase().includes(search) &&
+        !c.location?.toLowerCase().includes(search)) return false;
+    if (filter === 'pending') {
+      const owes = STATE.sales.some(
+        s => s.clientId === c.id && s.paymentStatus !== 'paid' && Number(s.amountPending || 0) > 0
+      );
+      if (!owes) return false;
+    }
+    return true;
+  });
+
+  // Sort
+  if (sort === 'alpha') {
+    list.sort((a, b) => a.name.localeCompare(b.name));
+  } else {
+    // recent — newest createdAt first
+    list.sort((a, b) => ((b.createdAt || '') > (a.createdAt || '') ? 1 : -1));
+  }
+
+  document.getElementById('cli-count').textContent = list.length + ' Clients';
+  const el = document.getElementById('cli-list');
+
+  if (!list.length) {
+    el.innerHTML =
+      '<div class="empty">' +
+        '<div class="empty-icon">&#128101;</div>' +
+        '<div class="empty-text">No clients yet</div>' +
+        '<div class="empty-sub">Tap + to add your first client</div>' +
+      '</div>';
+    return;
+  }
+
+  el.innerHTML = '<div class="card">';
+  list.forEach(c => {
+    const totalPending = STATE.sales
+      .filter(s => s.clientId === c.id && s.paymentStatus !== 'paid')
+      .reduce((s, r) => s + Number(r.amountPending || 0), 0);
+    const orderCount = STATE.sales.filter(s => s.clientId === c.id).length;
+
+    const payBadge = totalPending > 0
+      ? '<div style="font-size:13px;font-weight:800;color:var(--red)">' + fmt(totalPending) + ' due</div>'
+      : '<span class="badge b-green">Clear</span>';
+
+    el.innerHTML +=
+      '<div class="li" onclick="window.openClientDetail(\'' + c.id + '\')" style="cursor:pointer">' +
+        '<div class="li-av" style="background:' + colorFor(c.id) + '">' + initials(c.name) + '</div>' +
+        '<div class="li-info">' +
+          '<div class="li-name">' + c.name + '</div>' +
+          '<div class="li-sub">&#128205; ' + (c.location || '—') + ' &middot; ' + orderCount + ' orders</div>' +
+        '</div>' +
+        '<div class="li-right">' + payBadge + '</div>' +
+      '</div>';
+  });
+  el.innerHTML += '</div>';
 }
-window.submitClient = async (id) => {
-  const name = document.getElementById('cName').value.trim();
-  if (!name) return toast('Name required','error');
-  const location = document.getElementById('cLoc').value.trim();
-  const phone = document.getElementById('cPh').value.trim();
-  const notes = document.getElementById('cNotes').value.trim();
-  const existing = id ? STATE.clients.find(c=>c.id===id) : null;
-  const categories = existing?.categories || {};
-  const labels = existing?.labels || {};
-  document.querySelectorAll('input[data-cat]').forEach(inp => {
-    const cid = inp.dataset.cat;
-    const price = Number(inp.value)||0;
+
+function _wireChips() {
+  document.querySelectorAll('#cli-chips .chip-f').forEach(ch => {
+    ch.onclick = () => {
+      document.querySelectorAll('#cli-chips .chip-f').forEach(x => x.classList.remove('on'));
+      ch.classList.add('on');
+      renderClients();
+    };
+  });
+}
+
+// ── OPEN CLIENT MODAL (add / edit) ────────────────────────────
+export function openClientModal(editId = null) {
+  window._editCliId = editId || null;
+  const c = editId ? STATE.clients.find(x => x.id === editId) : null;
+
+  document.getElementById('cli-modal-title').textContent = editId ? 'Edit Client' : 'New Client';
+
+  // Build form first — this creates the input elements
+  _buildPriceRows(c);
+
+  // Now set values after inputs exist in the DOM
+  document.getElementById('c-name').value  = c?.name     || '';
+  document.getElementById('c-loc').value   = c?.location || '';
+  document.getElementById('c-phone').value = c?.phone    || '';
+  document.getElementById('c-notes').value = c?.notes    || '';
+
+  if (editId) closeModal('modal-cli-detail');
+  openModal('modal-client');
+}
+
+function _buildPriceRows(c = null) {
+  const el = document.getElementById('client-body');
+  if (!el) return;
+
+  el.innerHTML =
+    '<div class="form-group"><label class="form-label">Client Name *</label>' +
+      '<input class="form-input" id="c-name" placeholder="e.g. Royal Sweets"/></div>' +
+    '<div class="form-row">' +
+      '<div class="form-group"><label class="form-label">Location *</label>' +
+        '<input class="form-input" id="c-loc" placeholder="Area / City"/></div>' +
+      '<div class="form-group"><label class="form-label">Phone *</label>' +
+        '<input class="form-input" id="c-phone" placeholder="+91..."/></div>' +
+    '</div>' +
+    '<div class="form-group"><label class="form-label">Notes (optional)</label>' +
+      '<input class="form-input" id="c-notes" placeholder="Any remarks..."/></div>' +
+    '<div class="sec-hdr"><span class="sec-title">Selling Price per Pack &#8377; (set at least one)</span></div>';
+
+  STATE.settings.packCategories.forEach(cat => {
+    const existing = c?.categories?.[cat.id]?.sellingPrice || '';
+    el.innerHTML +=
+      '<div class="pack-card">' +
+        '<div class="pack-card-title">' + cat.model + ' ' + cat.size + '</div>' +
+        '<label class="form-label">Selling Price / Pack (&#8377;)</label>' +
+        '<input class="pack-input" type="number" inputmode="numeric"' +
+          ' id="csp_' + cat.id + '" placeholder="0 = not sold to this client"' +
+          ' value="' + existing + '"/>' +
+      '</div>';
+  });
+
+  el.innerHTML +=
+    '<button class="btn-primary" style="margin-top:16px" onclick="submitClient()">Save Client</button>';
+
+  // Restore values if editing
+  if (c) {
+    document.getElementById('c-name').value  = c.name     || '';
+    document.getElementById('c-loc').value   = c.location || '';
+    document.getElementById('c-phone').value = c.phone    || '';
+    document.getElementById('c-notes').value = c.notes    || '';
+  }
+}
+
+// ── SUBMIT CLIENT ─────────────────────────────────────────────
+export async function submitClient() {
+  const name  = document.getElementById('c-name')?.value.trim();
+  const loc   = document.getElementById('c-loc')?.value.trim();
+  const phone = document.getElementById('c-phone')?.value.trim();
+
+  if (!name)  { toast('Client name is required', true); return; }
+  if (!loc)   { toast('Location is required',    true); return; }
+  if (!phone) { toast('Phone is required',       true); return; }
+
+  // Collect selling prices
+  const categories = {};
+  let hasPrices = false;
+  STATE.settings.packCategories.forEach(cat => {
+    const price = Number(document.getElementById('csp_' + cat.id)?.value || 0);
     if (price > 0) {
-      const prev = categories[cid] || { sellingPrice:0, priceHistory:[] };
-      if (prev.sellingPrice !== price) {
-        prev.priceHistory = (prev.priceHistory||[]);
-        prev.priceHistory.push({ price, date: nowISO(), by: STATE.user.name });
-      }
-      prev.sellingPrice = price;
-      categories[cid] = prev;
-      if (!labels[cid]) labels[cid] = { totalLabels:0, sheetsAdded:0, labelsUsed:0, labelsWasted:0 };
+      const existing = window._editCliId
+        ? STATE.clients.find(x => x.id === window._editCliId)?.categories?.[cat.id]
+        : null;
+      categories[cat.id] = {
+        sellingPrice:  price,
+        priceHistory:  existing?.priceHistory || [],
+      };
+      hasPrices = true;
     }
   });
-  const rec = {
-    name, location, phone, notes, active:true,
-    categories, labels,
-    createdAt: existing?.createdAt || nowISO(),
-    createdBy: existing?.createdBy || STATE.user.name,
-    modifiedAt: nowISO(), modifiedBy: STATE.user.name,
-  };
-  if (id) await DB.set('clients/'+id, { ...existing, ...rec });
-  else { const k = await DB.push('clients', rec); rec.id = k; }
-  await logAudit(id?'UPDATE':'CREATE','clients', id||rec.id, name);
-  closeModal(); emit('data-changed'); toast('Saved','success');
-};
 
-window.openClientDetail = (id) => {
-  const x = STATE.clients.find(c=>c.id===id); if (!x) return;
-  const orders = clientOrders(id); const rev = clientRevenue(id); const pending = clientPending(id);
-  const cats = Object.entries(x.categories||{});
-  openModal(`
-    <div class="modal">
-      <div class="modal-header"><div class="modal-title">${escapeHtml(x.name)}</div><button class="modal-close" onclick="closeModal()">×</button></div>
-      <div class="modal-body">
-        <div class="kv"><span class="k">Location</span><span class="v">${escapeHtml(x.location||'—')}</span></div>
-        <div class="kv"><span class="k">Phone</span><span class="v">${escapeHtml(x.phone||'—')}</span></div>
-        <div class="kv"><span class="k">Orders</span><span class="v">${orders}</span></div>
-        <div class="kv"><span class="k">Revenue</span><span class="v">${fmt(rev)}</span></div>
-        <div class="kv"><span class="k">Pending</span><span class="v" style="color:${pending>0?'var(--red)':'var(--green)'}">${pending>0?fmt(pending):'Clear'}</span></div>
-        <div class="section-h"><h3>Selling prices</h3></div>
-        ${cats.length ? cats.map(([cid,c]) => {
-          const cat = getCategory(cid);
-          return `<div class="cat-line">
-            <div><div class="name">${cat?escapeHtml(cat.model+' '+cat.size):'(deleted)'}</div><div class="meta">history: ${(c.priceHistory||[]).length} change(s)</div></div>
-            <div style="font-weight:800">${fmt(c.sellingPrice)}</div>
-          </div>`;
-        }).join('') : '<div class="s" style="color:var(--text2);padding:8px 0">No prices set</div>'}
-        <div class="section-h"><h3>Update price</h3></div>
-        <select id="upCat">${STATE.settings.packCategories.map(p=>`<option value="${p.id}">${escapeHtml(p.model+' '+p.size)}</option>`).join('')}</select>
-        <div style="display:flex;gap:8px;margin-top:8px">
-          <input id="upPrice" type="number" inputmode="numeric" placeholder="₹ / pack" />
-          <button class="btn-primary" style="border-radius:12px;padding:0 18px" onclick="updateClientPrice('${id}')">Save</button>
-        </div>
-        <div class="row-actions">
-          <button class="btn-secondary" onclick="closeModal();openClientForm('${id}')">Edit details</button>
-          <button class="btn-danger" onclick="deleteClient('${id}')">Delete</button>
-        </div>
-      </div>
-    </div>
-  `);
-};
-window.updateClientPrice = async (id) => {
-  const cid = document.getElementById('upCat').value;
-  const price = Number(document.getElementById('upPrice').value)||0;
-  if (!price) return toast('Enter a price','error');
-  const x = STATE.clients.find(c=>c.id===id); if (!x) return;
-  const cats = x.categories || {};
-  const prev = cats[cid] || { priceHistory:[] };
-  prev.priceHistory = prev.priceHistory || [];
-  if (prev.sellingPrice) prev.priceHistory.push({ price: prev.sellingPrice, replacedAt:nowISO(), by:STATE.user.name });
-  prev.sellingPrice = price;
-  cats[cid] = prev;
-  const labels = x.labels || {};
-  if (!labels[cid]) labels[cid] = { totalLabels:0, sheetsAdded:0, labelsUsed:0, labelsWasted:0 };
-  await DB.update('clients/'+id, { categories:cats, labels, modifiedAt:nowISO(), modifiedBy:STATE.user.name });
-  await logAudit('UPDATE','clients/price', id, `${cid} → ${fmt(price)}`);
-  closeModal(); emit('data-changed'); toast('Price updated','success');
-};
-window.deleteClient = async (id) => {
-  if (clientOrders(id) > 0) return toast('Has sales — cannot delete','error');
-  const r = await confirmDialog({ title:'Delete client?', message:'They will be removed from the list.' });
-  if (!r.ok) return;
-  await DB.update('clients/'+id, { active:false, deletedAt:nowISO(), deletedBy:STATE.user.name });
-  await logAudit('DELETE','clients',id);
-  closeModal(); emit('data-changed'); toast('Deleted','success');
-};
+  if (!hasPrices) { toast('Set at least one selling price', true); return; }
+
+  // Build labels structure — auto-create entry for each category with price
+  const existingLabels = window._editCliId
+    ? STATE.clients.find(x => x.id === window._editCliId)?.labels || {}
+    : {};
+  const labels = { ...existingLabels };
+  Object.keys(categories).forEach(catId => {
+    if (!labels[catId]) {
+      labels[catId] = { totalLabels: 0, sheetsAdded: 0, labelsUsed: 0, labelsWasted: 0 };
+    }
+  });
+
+  const data = {
+    name, location: loc, phone,
+    notes:      document.getElementById('c-notes')?.value || '',
+    categories, labels,
+    active:     true,
+    createdAt:  window._editCliId
+      ? STATE.clients.find(x => x.id === window._editCliId)?.createdAt || nowISO()
+      : nowISO(),
+    createdBy:  window._editCliId
+      ? STATE.clients.find(x => x.id === window._editCliId)?.createdBy || STATE.user.name
+      : STATE.user.name,
+    modifiedAt: nowISO(),
+    modifiedBy: STATE.user.name,
+  };
+
+  const btn = document.querySelector('#modal-client .btn-primary');
+  if (btn) { btn.textContent = 'Saving…'; btn.disabled = true; }
+
+  try {
+    if (window._editCliId) {
+      await DB.update('clients/' + window._editCliId, data);
+      toast('Client updated!');
+    } else {
+      await DB.push('clients', data);
+      toast('Client added!');
+    }
+    closeModal('modal-client');
+    window.dispatchEvent(new CustomEvent('zp:data-changed'));
+  } catch (err) {
+    toast('Failed: ' + err.message, true);
+  } finally {
+    if (btn) { btn.textContent = 'Save Client'; btn.disabled = false; }
+  }
+}
+
+// ── CLIENT DETAIL MODAL ───────────────────────────────────────
+export function openClientDetail(clientId) {
+  window._editCliId = clientId;
+  const c = STATE.clients.find(x => x.id === clientId);
+  if (!c) return;
+
+  // Header
+  const av = document.getElementById('cdet-av');
+  av.textContent   = initials(c.name);
+  av.style.background = colorFor(c.id);
+  document.getElementById('cdet-name').textContent = c.name;
+  document.getElementById('cdet-sub').textContent  = '📍 ' + (c.location || '—') + '  📞 ' + (c.phone || '—');
+
+  // Body
+  const cSales   = STATE.sales.filter(s => s.clientId === clientId);
+  const totalRev = cSales.reduce((s, r) => s + Number(r.totalRevenue || 0), 0);
+  const pending  = cSales.filter(s => s.paymentStatus !== 'paid')
+                         .reduce((s, r) => s + Number(r.amountPending || 0), 0);
+
+  let priceRows = '';
+  Object.entries(c.categories || {}).forEach(([catId, cat]) => {
+    priceRows +=
+      '<div class="info-row">' +
+        '<span class="info-label">' + getCatName(catId) + '</span>' +
+        '<span class="info-val">' + fmt(cat.sellingPrice) + '/pack</span>' +
+      '</div>';
+  });
+
+  // Price update select
+  const catOpts = Object.keys(c.categories || {}).map(catId =>
+    '<option value="' + catId + '">' + getCatName(catId) + '</option>'
+  ).join('');
+
+  document.getElementById('cdet-body').innerHTML =
+    '<div class="card-sm" style="margin-bottom:12px">' +
+      '<div class="sec-title" style="margin-bottom:8px">Selling Prices</div>' +
+      (priceRows || '<div style="font-size:13px;color:var(--text3)">No prices set</div>') +
+    '</div>' +
+
+    '<div class="card-sm" style="margin-bottom:12px">' +
+      '<div class="sec-title" style="margin-bottom:8px">Orders Summary</div>' +
+      '<div class="info-row"><span class="info-label">Total Orders</span><span class="info-val">' + cSales.length + '</span></div>' +
+      '<div class="info-row"><span class="info-label">Total Revenue</span><span class="info-val">' + fmt(totalRev) + '</span></div>' +
+      '<div class="info-row" style="border:none"><span class="info-label">Pending Amount</span>' +
+        '<span class="info-val" style="color:var(--red)">' + fmt(pending) + '</span></div>' +
+    '</div>' +
+
+    '<div class="card-sm" style="margin-bottom:16px">' +
+      '<div class="sec-title" style="margin-bottom:10px">Update Selling Price</div>' +
+      '<div class="form-row" style="margin-bottom:10px">' +
+        '<div class="form-group" style="margin-bottom:0">' +
+          '<label class="form-label">Pack Type</label>' +
+          '<select class="form-select" id="cdet-cat-sel">' + catOpts + '</select>' +
+        '</div>' +
+        '<div class="form-group" style="margin-bottom:0">' +
+          '<label class="form-label">New Price (&#8377;)</label>' +
+          '<input class="form-input" type="number" inputmode="numeric" id="cdet-new-price" placeholder="0"/>' +
+        '</div>' +
+      '</div>' +
+      '<button class="btn-primary" style="padding:11px" onclick="window.submitPriceUpdate()">Update Price</button>' +
+    '</div>' +
+
+    '<div style="display:flex;gap:10px">' +
+      '<button class="btn-secondary" style="flex:1" onclick="window.openClientModal(\'' + clientId + '\')">Edit</button>' +
+      '<button class="btn-danger"    style="flex:1" onclick="window.deleteClient()">Delete</button>' +
+    '</div>';
+
+  openModal('modal-cli-detail');
+}
+
+// ── UPDATE PRICE ──────────────────────────────────────────────
+export async function submitPriceUpdate() {
+  const clientId = window._editCliId;
+  const catId    = document.getElementById('cdet-cat-sel')?.value;
+  const newPrice = Number(document.getElementById('cdet-new-price')?.value || 0);
+
+  if (!newPrice) { toast('Enter new price', true); return; }
+
+  const c        = STATE.clients.find(x => x.id === clientId);
+  const oldPrice = c?.categories?.[catId]?.sellingPrice || 0;
+  const history  = [
+    ...(c?.categories?.[catId]?.priceHistory || []),
+    { oldPrice, newPrice, date: today(), changedBy: STATE.user.name },
+  ];
+
+  await DB.update('clients/' + clientId + '/categories/' + catId, {
+    sellingPrice: newPrice,
+    priceHistory: history,
+  });
+
+  toast('Price updated!');
+  window.dispatchEvent(new CustomEvent('zp:data-changed'));
+  // Reopen detail with fresh data after reload
+  setTimeout(() => openClientDetail(clientId), 600);
+}
+
+// ── DELETE CLIENT ─────────────────────────────────────────────
+export async function deleteClient() {
+  const clientId = window._editCliId;
+  const c        = STATE.clients.find(x => x.id === clientId);
+  if (!c) return;
+
+  const ok = await showConfirm('Delete ' + c.name + '?', 'This client will be removed from the app.');
+  if (!ok) return;
+
+  await DB.update('clients/' + clientId, { active: false });
+  toast('Client deleted');
+  closeModal('modal-cli-detail');
+  window.dispatchEvent(new CustomEvent('zp:data-changed'));
+}
+
+// ── EXPOSE TO WINDOW ──────────────────────────────────────────
+window.openClientDetail  = openClientDetail;
+window.openClientModal   = openClientModal;
+window.submitClient      = submitClient;
+window.submitPriceUpdate = submitPriceUpdate;
+window.deleteClient      = deleteClient;

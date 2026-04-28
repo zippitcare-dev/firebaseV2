@@ -1,170 +1,227 @@
-import { DB, objToArr, nowISO } from './firebase.js';
+// settings.js
+import { DB, nowISO } from './firebase.js';
 import { STATE } from './state.js';
-import { toast, openModal, closeModal, confirmDialog, setPageTitle, escapeHtml } from './ui.js';
-import { logAudit } from './audit.js';
+import { toast, showConfirm, openModal, closeModal } from './ui.js';
 
-const DEFAULT_CATEGORIES = [
-  { id:'cat_sq_1l',  model:'Square',  size:'1L',    bottlesPerPack:12 },
-  { id:'cat_sq_500', model:'Square',  size:'500ml', bottlesPerPack:24 },
-  { id:'cat_sq_250', model:'Square',  size:'250ml', bottlesPerPack:35 },
-  { id:'cat_pr_1l',  model:'Premium', size:'1L',    bottlesPerPack:12 },
-  { id:'cat_pr_500', model:'Premium', size:'500ml', bottlesPerPack:24 },
-  { id:'cat_pr_250', model:'Premium', size:'250ml', bottlesPerPack:35 },
-];
+// ── OPEN SETTINGS MODAL ───────────────────────────────────────
+export function openSettingsModal() {
+  _renderPackList();
+  _renderSheetList();
+  _renderExpCatList();
+  _populateSheetCatSelect();
+  document.getElementById('low-label-threshold').value = STATE.settings.lowLabelAlertPacks ?? 5;
+  openModal('modal-settings');
+}
 
-export async function loadSettings() {
-  const data = await DB.get('settings');
-  if (!data || !data.packCategories) {
-    const seed = {
-      packCategories: DEFAULT_CATEGORIES,
-      labelSheets: DEFAULT_CATEGORIES.map(c => ({ id:'ls_'+c.id, catId:c.id, labelsPerSheet:c.bottlesPerPack*2, pricePerSheet:25 })),
-      expenseCategories: ['Transport','Salary','Rent','Utilities','Other'],
-      lowLabelAlertPacks: 5,
-    };
-    await DB.set('settings', seed);
-    STATE.settings = seed;
-  } else {
-    STATE.settings = {
-      packCategories: data.packCategories || [],
-      labelSheets: data.labelSheets || [],
-      expenseCategories: data.expenseCategories || [],
-      lowLabelAlertPacks: data.lowLabelAlertPacks ?? 5,
-    };
+// ── RENDER LISTS ──────────────────────────────────────────────
+function _renderPackList() {
+  const el = document.getElementById('s-pack-list');
+  if (!el) return;
+  if (!STATE.settings.packCategories.length) {
+    el.innerHTML = '<div style="font-size:13px;color:var(--text3);padding:6px 0">No pack categories yet</div>';
+    return;
   }
-  return STATE.settings;
+  el.innerHTML = STATE.settings.packCategories.map((c, i) =>
+    '<div class="settings-row">' +
+      '<span>' + c.model + ' ' + c.size +
+        ' <span style="color:var(--text3)">(' + c.bottlesPerPack + ' bottles/pack)</span>' +
+      '</span>' +
+      '<button onclick="window.sRemovePack(' + i + ')">&#10005;</button>' +
+    '</div>'
+  ).join('');
 }
 
-export function getCategory(catId) { return STATE.settings.packCategories.find(c => c.id === catId); }
-export function getLabelSheet(catId) { return STATE.settings.labelSheets.find(l => l.catId === catId); }
+function _renderSheetList() {
+  const el = document.getElementById('s-sheet-list');
+  if (!el) return;
+  if (!STATE.settings.labelSheets.length) {
+    el.innerHTML = '<div style="font-size:13px;color:var(--text3);padding:6px 0">No label sheets configured yet</div>';
+    return;
+  }
+  el.innerHTML = STATE.settings.labelSheets.map((s, i) => {
+    const cat = STATE.settings.packCategories.find(c => c.id === s.catId);
+    const catName = cat ? cat.model + ' ' + cat.size : s.catId;
+    return '<div class="settings-row">' +
+      '<span>' + catName + ': ' + s.labelsPerSheet + ' labels/sheet @ &#8377;' + s.pricePerSheet + '</span>' +
+      '<button onclick="window.sRemoveSheet(' + i + ')">&#10005;</button>' +
+    '</div>';
+  }).join('');
+}
+
+function _renderExpCatList() {
+  const el = document.getElementById('s-expcat-list');
+  if (!el) return;
+  if (!STATE.settings.expenseCategories.length) {
+    el.innerHTML = '<div style="font-size:13px;color:var(--text3);padding:6px 0">No categories yet</div>';
+    return;
+  }
+  el.innerHTML = STATE.settings.expenseCategories.map((c, i) =>
+    '<div class="settings-row">' +
+      '<span>' + c + '</span>' +
+      '<button onclick="window.sRemoveExpCat(' + i + ')">&#10005;</button>' +
+    '</div>'
+  ).join('');
+}
+
+function _populateSheetCatSelect() {
+  const sel = document.getElementById('new-sheet-cat');
+  if (!sel) return;
+  sel.innerHTML = '<option value="">— Select category —</option>' +
+    STATE.settings.packCategories.map(c =>
+      '<option value="' + c.id + '">' + c.model + ' ' + c.size + '</option>'
+    ).join('');
+}
+
+// ── SAVE TO FIREBASE ──────────────────────────────────────────
+async function _saveSettings(successMsg) {
+  await DB.set('settings', {
+    packCategories:     STATE.settings.packCategories,
+    labelSheets:        STATE.settings.labelSheets,
+    expenseCategories:  STATE.settings.expenseCategories,
+    lowLabelAlertPacks: STATE.settings.lowLabelAlertPacks,
+  });
+  toast(successMsg || 'Saved!');
+}
+
+// ── PACK CATEGORIES ───────────────────────────────────────────
+export async function sAddPack() {
+  const model   = document.getElementById('new-pack-model').value.trim();
+  const size    = document.getElementById('new-pack-size').value.trim();
+  const bottles = Number(document.getElementById('new-pack-bottles').value || 0);
+
+  if (!model)   { toast('Enter model name (e.g. Square)', true); return; }
+  if (!size)    { toast('Enter size (e.g. 1L)',            true); return; }
+  if (!bottles) { toast('Enter bottles per pack',          true); return; }
+
+  // Prevent duplicate id
+  const id = model.toLowerCase().replace(/\s+/g,'') + size.toLowerCase().replace(/[^a-z0-9]/g,'') + '_' + Date.now();
+
+  STATE.settings.packCategories.push({ id, model, size, bottlesPerPack: bottles });
+
+  document.getElementById('new-pack-model').value   = '';
+  document.getElementById('new-pack-size').value    = '';
+  document.getElementById('new-pack-bottles').value = '';
+
+  await _saveSettings('Pack category added!');
+  _renderPackList();
+  _populateSheetCatSelect();
+
+  // Notify other modules that settings changed
+  window.dispatchEvent(new CustomEvent('zp:settings-changed'));
+}
+
+export async function sRemovePack(index) {
+  const cat = STATE.settings.packCategories[index];
+  if (!cat) return;
+  const ok = await showConfirm('Remove ' + cat.model + ' ' + cat.size + '?', 'This will also remove its label sheet configuration.');
+  if (!ok) return;
+
+  // Remove associated label sheet too
+  STATE.settings.labelSheets = STATE.settings.labelSheets.filter(s => s.catId !== cat.id);
+  STATE.settings.packCategories.splice(index, 1);
+
+  await _saveSettings('Pack category removed');
+  _renderPackList();
+  _renderSheetList();
+  _populateSheetCatSelect();
+  window.dispatchEvent(new CustomEvent('zp:settings-changed'));
+}
+
+// ── LABEL SHEETS ──────────────────────────────────────────────
+export async function sAddSheet() {
+  const catId  = document.getElementById('new-sheet-cat').value;
+  const labels = Number(document.getElementById('new-sheet-labels').value || 0);
+  const price  = Number(document.getElementById('new-sheet-price').value  || 25);
+
+  if (!catId)  { toast('Select a pack category', true); return; }
+  if (!labels) { toast('Enter labels per sheet',  true); return; }
+  if (!price)  { toast('Enter price per sheet',   true); return; }
+
+  // Remove existing sheet for this category (one sheet config per category)
+  STATE.settings.labelSheets = STATE.settings.labelSheets.filter(s => s.catId !== catId);
+
+  STATE.settings.labelSheets.push({
+    id:            'ls_' + catId + '_' + Date.now(),
+    catId,
+    labelsPerSheet: labels,
+    pricePerSheet:  price,
+  });
+
+  document.getElementById('new-sheet-labels').value = '';
+  document.getElementById('new-sheet-price').value  = '25';
+
+  await _saveSettings('Label sheet saved!');
+  _renderSheetList();
+  window.dispatchEvent(new CustomEvent('zp:settings-changed'));
+}
+
+export async function sRemoveSheet(index) {
+  const sheet = STATE.settings.labelSheets[index];
+  if (!sheet) return;
+  const cat = STATE.settings.packCategories.find(c => c.id === sheet.catId);
+  const ok  = await showConfirm('Remove label sheet for ' + (cat ? cat.model + ' ' + cat.size : sheet.catId) + '?', '');
+  if (!ok) return;
+
+  STATE.settings.labelSheets.splice(index, 1);
+  await _saveSettings('Label sheet removed');
+  _renderSheetList();
+  window.dispatchEvent(new CustomEvent('zp:settings-changed'));
+}
+
+// ── EXPENSE CATEGORIES ────────────────────────────────────────
+export async function sAddExpCat() {
+  const val = document.getElementById('new-expcat').value.trim();
+  if (!val) { toast('Enter category name', true); return; }
+
+  if (STATE.settings.expenseCategories.includes(val)) {
+    toast('Category already exists', true); return;
+  }
+
+  STATE.settings.expenseCategories.push(val);
+  document.getElementById('new-expcat').value = '';
+
+  await _saveSettings('Category added!');
+  _renderExpCatList();
+}
+
+export async function sRemoveExpCat(index) {
+  const cat = STATE.settings.expenseCategories[index];
+  if (!cat) return;
+  const ok = await showConfirm('Remove "' + cat + '" category?', '');
+  if (!ok) return;
+
+  STATE.settings.expenseCategories.splice(index, 1);
+  await _saveSettings('Category removed');
+  _renderExpCatList();
+}
+
+// ── LOW LABEL ALERT THRESHOLD ─────────────────────────────────
+export async function saveLowLabelThreshold() {
+  const val = Number(document.getElementById('low-label-threshold').value || 5);
+  if (val < 1) { toast('Threshold must be at least 1', true); return; }
+
+  STATE.settings.lowLabelAlertPacks = val;
+  await _saveSettings('Alert threshold updated!');
+}
+
+// ── HELPERS USED BY OTHER MODULES ─────────────────────────────
+export function getCatName(catId) {
+  const cat = STATE.settings.packCategories.find(c => c.id === catId);
+  return cat ? cat.model + ' ' + cat.size : catId;
+}
+
+export function getSheet(catId) {
+  return STATE.settings.labelSheets.find(s => s.catId === catId) || null;
+}
+
 export function labelCostPerPack(catId) {
-  const cat = getCategory(catId); const ls = getLabelSheet(catId);
-  if (!cat || !ls || !ls.labelsPerSheet) return 0;
-  return (Number(ls.pricePerSheet||0) / Number(ls.labelsPerSheet)) * Number(cat.bottlesPerPack||0);
+  const sheet = getSheet(catId);
+  const cat   = STATE.settings.packCategories.find(c => c.id === catId);
+  if (!sheet || !cat) return 0;
+  return (sheet.pricePerSheet / sheet.labelsPerSheet) * cat.bottlesPerPack;
 }
 
-export async function renderSettings() {
-  setPageTitle('Settings');
-  const c = document.getElementById('content');
-  const s = STATE.settings;
-  c.innerHTML = `
-    <div class="card">
-      <div class="t">Low Labels Alert</div>
-      <div class="s">Show alert when packs ready ≤ this number</div>
-      <div style="display:flex;gap:8px;margin-top:10px">
-        <input id="lowAlert" type="number" inputmode="numeric" value="${s.lowLabelAlertPacks}" />
-        <button class="pill blue" onclick="saveLowAlert()" style="padding:10px 18px">Save</button>
-      </div>
-    </div>
-
-    <div class="section-h"><h3>Pack categories</h3></div>
-    ${s.packCategories.map(p => `
-      <div class="cat-line">
-        <div>
-          <div class="name">${escapeHtml(p.model)} ${escapeHtml(p.size)}</div>
-          <div class="meta">${p.bottlesPerPack} bottles / pack</div>
-        </div>
-        <button onclick="removeCategory('${p.id}')">Remove</button>
-      </div>
-    `).join('')}
-    <div class="add-form">
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-        <div><label class="lbl">Model</label><input id="cModel" placeholder="Square" /></div>
-        <div><label class="lbl">Size</label><input id="cSize" placeholder="1L" /></div>
-      </div>
-      <label class="lbl">Bottles per pack</label>
-      <input id="cBpp" type="number" inputmode="numeric" placeholder="12" />
-      <button class="btn-primary" style="margin-top:10px;height:42px;border-radius:10px;width:100%;font-weight:700" onclick="addCategory()">+ Add category</button>
-    </div>
-
-    <div class="section-h"><h3>Label sheets</h3></div>
-    ${s.labelSheets.map(l => {
-      const cat = getCategory(l.catId);
-      return `<div class="cat-line">
-        <div>
-          <div class="name">${cat?escapeHtml(cat.model+' '+cat.size):'(deleted cat)'}</div>
-          <div class="meta">${l.labelsPerSheet} labels/sheet · ₹${l.pricePerSheet}/sheet</div>
-        </div>
-        <button onclick="removeLabelSheet('${l.id}')">Remove</button>
-      </div>`;
-    }).join('')}
-    <div class="add-form">
-      <label class="lbl">Category</label>
-      <select id="lsCat">${s.packCategories.map(p=>`<option value="${p.id}">${escapeHtml(p.model+' '+p.size)}</option>`).join('')}</select>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-        <div><label class="lbl">Labels / sheet</label><input id="lsLps" type="number" inputmode="numeric" placeholder="24" /></div>
-        <div><label class="lbl">Price / sheet (₹)</label><input id="lsPps" type="number" inputmode="numeric" value="25" /></div>
-      </div>
-      <button class="btn-primary" style="margin-top:10px;height:42px;border-radius:10px;width:100%;font-weight:700" onclick="addLabelSheet()">+ Add / Update sheet</button>
-    </div>
-
-    <div class="section-h"><h3>Expense categories</h3></div>
-    ${s.expenseCategories.map(e => `
-      <div class="cat-line">
-        <div class="name">${escapeHtml(e)}</div>
-        <button onclick="removeExpCat('${escapeHtml(e)}')">Remove</button>
-      </div>
-    `).join('')}
-    <div class="add-form">
-      <label class="lbl">Name</label>
-      <input id="ecName" placeholder="e.g. Marketing" />
-      <button class="btn-primary" style="margin-top:10px;height:42px;border-radius:10px;width:100%;font-weight:700" onclick="addExpCat()">+ Add expense category</button>
-    </div>
-  `;
-}
-
-window.saveLowAlert = async () => {
-  const v = Math.max(0, Number(document.getElementById('lowAlert').value)||0);
-  STATE.settings.lowLabelAlertPacks = v;
-  await DB.update('settings', { lowLabelAlertPacks: v });
-  toast('Saved','success');
-};
-window.addCategory = async () => {
-  const model = document.getElementById('cModel').value.trim();
-  const size = document.getElementById('cSize').value.trim();
-  const bpp = Number(document.getElementById('cBpp').value)||0;
-  if (!model || !size || !bpp) return toast('Fill all fields','error');
-  const id = 'cat_' + Date.now();
-  STATE.settings.packCategories.push({ id, model, size, bottlesPerPack:bpp });
-  await DB.update('settings', { packCategories: STATE.settings.packCategories });
-  await logAudit('CREATE','settings/packCategories',id,`${model} ${size}`);
-  renderSettings(); toast('Added','success');
-};
-window.removeCategory = async (id) => {
-  const r = await confirmDialog({ title:'Remove category?', message:'This will not delete past records that use it.' });
-  if (!r.ok) return;
-  STATE.settings.packCategories = STATE.settings.packCategories.filter(c=>c.id!==id);
-  STATE.settings.labelSheets = STATE.settings.labelSheets.filter(l=>l.catId!==id);
-  await DB.update('settings', { packCategories: STATE.settings.packCategories, labelSheets: STATE.settings.labelSheets });
-  await logAudit('DELETE','settings/packCategories',id);
-  renderSettings(); toast('Removed','success');
-};
-window.addLabelSheet = async () => {
-  const catId = document.getElementById('lsCat').value;
-  const lps = Number(document.getElementById('lsLps').value)||0;
-  const pps = Number(document.getElementById('lsPps').value)||25;
-  if (!catId || !lps) return toast('Fill all fields','error');
-  let arr = STATE.settings.labelSheets.filter(l=>l.catId!==catId);
-  arr.push({ id:'ls_'+catId, catId, labelsPerSheet:lps, pricePerSheet:pps });
-  STATE.settings.labelSheets = arr;
-  await DB.update('settings', { labelSheets: arr });
-  await logAudit('UPDATE','settings/labelSheets',catId,`${lps}/sheet @₹${pps}`);
-  renderSettings(); toast('Saved','success');
-};
-window.removeLabelSheet = async (id) => {
-  STATE.settings.labelSheets = STATE.settings.labelSheets.filter(l=>l.id!==id);
-  await DB.update('settings', { labelSheets: STATE.settings.labelSheets });
-  renderSettings(); toast('Removed','success');
-};
-window.addExpCat = async () => {
-  const v = document.getElementById('ecName').value.trim();
-  if (!v) return;
-  if (STATE.settings.expenseCategories.includes(v)) return toast('Already exists','error');
-  STATE.settings.expenseCategories.push(v);
-  await DB.update('settings', { expenseCategories: STATE.settings.expenseCategories });
-  renderSettings(); toast('Added','success');
-};
-window.removeExpCat = async (v) => {
-  STATE.settings.expenseCategories = STATE.settings.expenseCategories.filter(x=>x!==v);
-  await DB.update('settings', { expenseCategories: STATE.settings.expenseCategories });
-  renderSettings();
-};
+// ── EXPOSE TO WINDOW ──────────────────────────────────────────
+window.sRemovePack   = sRemovePack;
+window.sRemoveSheet  = sRemoveSheet;
+window.sRemoveExpCat = sRemoveExpCat;
